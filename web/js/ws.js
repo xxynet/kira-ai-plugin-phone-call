@@ -28,29 +28,34 @@ function _doConnect() {
   }
 
   // Use PluginPageContext.createWebSocket to inject auth token automatically
-  ws = window.PluginPageContext.createWebSocket('/call')
+  const socket = window.PluginPageContext.createWebSocket('/call')
+  ws = socket
 
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (ws !== socket) return
     reconnectDelay = 1000
     statusHandler?.('connected')
   }
 
-  ws.onmessage = (event) => {
+  socket.onmessage = (event) => {
+    if (ws !== socket) return
     if (typeof event.data === 'string') {
+      let data
       try {
-        const data = JSON.parse(event.data)
-        if (messageHandler) messageHandler(data)
+        data = JSON.parse(event.data)
       } catch (_) {
-        // ignore non-JSON text frames
+        return
       }
+      messageHandler?.(data)
     }
   }
 
-  ws.onerror = () => {
+  socket.onerror = () => {
     // onerror is always followed by onclose
   }
 
-  ws.onclose = () => {
+  socket.onclose = () => {
+    if (ws !== socket) return
     ws = null
     statusHandler?.('disconnected')
     if (!reconnectEnabled) return
@@ -77,9 +82,9 @@ export function sendAudio(data) {
  * Send a JSON control message.
  * @param {string} type - Message type (e.g. 'audio_end', 'clear').
  */
-export function sendControl(type) {
+export function sendControl(type, payload = {}) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return
-  ws.send(JSON.stringify({ type }))
+  ws.send(JSON.stringify({ ...payload, type }))
 }
 
 /**

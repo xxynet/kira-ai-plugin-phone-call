@@ -4,6 +4,7 @@ import * as recorder from './recorder.js'
 import * as player from './player.js'
 import { setLocale, t } from './i18n.js'
 import { loadPersona, loadPersonaAvatar } from './persona.js'
+import { loadSessions } from './sessions.js'
 
 const $ = (id) => document.getElementById(id)
 let state = 'disconnected'
@@ -23,19 +24,49 @@ let personaRequest = 0
 let personaController = null
 let avatarController = null
 let errorKey = null
+let callId = null
+let callReady = false
+let boundSession = null
+let sessionsLoading = false
+
+async function refreshSessions() {
+  if (callActive || sessionsLoading) return
+  sessionsLoading = true
+  render()
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 10000)
+  try {
+    const sessions = await loadSessions(controller.signal)
+    const selected = $('session-select').value
+    $('session-select').replaceChildren(new Option(t(sessions.length ? 'selectSession' : 'noSessions'), ''))
+    for (const session of sessions) {
+      $('session-select').add(new Option((session.title ? session.title + ' · ' : '') + session.id, session.id))
+    }
+    $('session-select').value = selected
+    if (errorKey === 'sessionsError') clearError()
+  } catch {
+    showError('', 'sessionsError')
+  } finally {
+    clearTimeout(timer)
+    sessionsLoading = false
+    render()
+  }
+}
 
 function setIcon(id, icon) {
   $(id).querySelector('use').setAttribute('href', './icons.svg#' + icon)
 }
 
 function render() {
+  $('session-select').disabled = callActive || ending || sessionsLoading
+  $('btn-refresh-sessions').disabled = callActive || ending || sessionsLoading
   $('app').dataset.state = state
   $('app').dataset.muted = String(micMuted)
   $('status-text').textContent = t(clearing ? 'clearing' : micMuted && state === 'listening' ? 'muted' : state)
   $('btn-call').classList.toggle('hangup', callActive)
   $('btn-call').setAttribute('aria-label', t(callActive ? 'hangup' : 'dial'))
   $('call-label').textContent = t(ending ? 'ending' : callActive ? 'hangup' : 'dial')
-  $('btn-clear').disabled = !callActive || !ws.isConnected() || busy || clearing || player.isPlaying()
+  $('btn-clear').disabled = !callReady || !callActive || !ws.isConnected() || busy || clearing || player.isPlaying()
   $('btn-mute').disabled = !callActive || !ws.isConnected()
   $('btn-mute').setAttribute('aria-pressed', String(micMuted))
   $('btn-mute').setAttribute('aria-label', t(micMuted ? 'unmuteAction' : 'muteAction'))
@@ -67,6 +98,8 @@ function applyContext(ctx) {
   $('call-duration').setAttribute('aria-label', t('duration'))
   document.querySelector('.controls').setAttribute('aria-label', t('controls'))
   $('btn-close-captions').setAttribute('aria-label', t('closeCaptions'))
+  const placeholder = $('session-select').options[0]
+  placeholder.textContent = t($('session-select').options.length > 1 ? 'selectSession' : 'noSessions')
   for (const element of document.querySelectorAll('[data-no-speech]')) element.textContent = t('noSpeech')
   render()
 }
@@ -178,22 +211,24 @@ function pauseListening() {
 }
 
 function resumeListening() {
-  if (!callActive || !ws.isConnected() || busy || clearing || player.isPlaying()) return
+  if (!callReady || !callActive || !ws.isConnected() || busy || clearing || player.isPlaying()) return
   if (!micMuted && !recorder.isListening()) recorder.setListening(true)
   setState('listening')
+  ws.sendControl('availability', { available: true })
 }
 
 async function handleUtterance(blob) {
-  if (!callActive || micMuted || busy || clearing || !ws.isConnected()) return
+  if (!callReady || !callActive || micMuted || busy || clearing || !ws.isConnected()) return
   const generation = callGeneration
   busy = true
   pauseListening()
   setState('thinking')
+  ws.sendControl('availability', { available: false })
   try {
     const buffer = await blob.arrayBuffer()
     if (!callActive || generation !== callGeneration || !ws.isConnected()) return
     ws.sendAudio(buffer)
-    ws.sendControl('audio_end')
+    ws.sendControl('audio_end', { mime: blob.type, utterance_id: crypto.randomUUID() })
   } catch {
     if (generation !== callGeneration) return
     busy = false
@@ -209,11 +244,25 @@ player.onStateChange(
     setState('speaking')
   },
   () => { if (callActive) resumeListening() },
+  (id, status) => { if (id && callActive) ws.sendControl('playback_done', { id, status }) },
 )
 
 function handleMessage(data) {
   if (!callActive) return
   switch (data.type) {
+    case 'bound':
+      callId = data.call_id
+      break
+    case 'ready':
+      callReady = true
+      busy = data.busy === true
+      if (startedAt === null) {
+        startedAt = performance.now()
+        durationTimer = setInterval(updateDuration, 1000)
+      }
+      if (busy) setState('thinking')
+      else resumeListening()
+      break
     case 'status':
       if (data.state === 'thinking' || data.state === 'speaking') {
         busy = true
@@ -231,12 +280,13 @@ function handleMessage(data) {
     case 'audio':
       if (data.data && data.mime) {
         pauseListening()
-        player.enqueue(data.data, data.mime)
+        player.enqueue(data.data, data.mime, data.id)
       }
       break
     case 'error':
       if (data.message) showError(data.message)
       else showError('', 'callError')
+      if (data.fatal) void endCall()
       break
     case 'cleared':
       clearing = false
@@ -248,6 +298,13 @@ function handleMessage(data) {
 
 async function startCall() {
   if (callActive || ending) return
+  boundSession = $('session-select').value
+  if (!boundSession) {
+    showError('', 'sessionRequired')
+    return
+  }
+  callId = null
+  callReady = false
   const generation = ++callGeneration
   callActive = true
   busy = false
@@ -268,7 +325,9 @@ async function startCall() {
   }
 
   recorder.setMuted(false)
-  recorder.start(handleUtterance)
+  recorder.start(handleUtterance, (activity) => {
+    if (activity === 'speech') ws.sendControl('availability', { available: false })
+  })
   pauseListening()
   try {
     ws.connect(
@@ -278,12 +337,9 @@ async function startCall() {
         busy = false
         clearing = false
         if (connection === 'connected') {
-          if (startedAt === null) {
-            startedAt = performance.now()
-            durationTimer = setInterval(updateDuration, 1000)
-          }
-          resumeListening()
+          ws.sendControl('start', callId ? { call_id: callId } : { session_id: boundSession })
         } else {
+          callReady = false
           player.stopAll()
           pauseListening()
           setState('connecting')
@@ -304,7 +360,9 @@ async function endCall() {
   ++personaRequest
   personaController?.abort()
   avatarController?.abort()
+  ws.sendControl('hangup')
   ws.disconnect()
+  callReady = false
   player.stopAll()
   updateDuration()
   clearInterval(durationTimer)
@@ -344,6 +402,7 @@ async function init() {
     $('avatar-fallback').hidden = false
   }
   $('btn-call').addEventListener('click', () => callActive ? endCall() : startCall())
+  $('btn-refresh-sessions').addEventListener('click', refreshSessions)
   $('btn-mute').addEventListener('click', () => {
     micMuted = !micMuted
     recorder.setMuted(micMuted)
@@ -382,7 +441,7 @@ async function init() {
     avatarController?.abort()
     if (avatarUrl) URL.revokeObjectURL(avatarUrl)
   })
-  await refreshPersona()
+  await Promise.all([refreshPersona(), refreshSessions()])
   $('btn-call').disabled = false
 }
 

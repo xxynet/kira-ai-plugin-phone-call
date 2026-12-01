@@ -12,15 +12,17 @@ let currentAudio = null
 let onPlayCallback = null
 /** @type {Function|null} */
 let onEndCallback = null
+let onClipEndCallback = null
 
 /**
  * Register callbacks for playback state changes.
  * @param {Function} onPlay - Called when audio starts playing.
  * @param {Function} onEnd  - Called when all queued audio finishes.
  */
-export function onStateChange(onPlay, onEnd) {
+export function onStateChange(onPlay, onEnd, onClipEnd) {
   onPlayCallback = onPlay
   onEndCallback = onEnd
+  onClipEndCallback = onClipEnd
 }
 
 /**
@@ -28,8 +30,8 @@ export function onStateChange(onPlay, onEnd) {
  * @param {string} base64Data - Raw base64 string (no data: prefix).
  * @param {string} mime       - MIME type, e.g. 'audio/mpeg'.
  */
-export function enqueue(base64Data, mime) {
-  queue.push({ base64Data, mime })
+export function enqueue(base64Data, mime, id) {
+  queue.push({ base64Data, mime, id })
   if (!playing) {
     _playNext()
   }
@@ -44,16 +46,19 @@ function _playNext() {
   }
 
   playing = true
-  const { base64Data, mime } = queue.shift()
+  const { base64Data, mime, id } = queue.shift()
 
   if (onPlayCallback) onPlayCallback()
 
   const audio = new Audio(`data:${mime};base64,${base64Data}`)
   audio.muted = muted
   currentAudio = audio
+  audio.clipId = id
+  audio.wasMuted = muted
 
   audio.onended = () => {
     if (currentAudio !== audio) return
+    onClipEndCallback?.(id, audio.wasMuted ? 'muted' : 'ended')
     currentAudio = null
     _playNext()
   }
@@ -61,6 +66,7 @@ function _playNext() {
   audio.onerror = (e) => {
     if (currentAudio !== audio) return
     console.error('[player] audio playback error:', e)
+    onClipEndCallback?.(id, 'error')
     currentAudio = null
     _playNext()
   }
@@ -68,6 +74,7 @@ function _playNext() {
   audio.play().catch((err) => {
     if (currentAudio !== audio) return
     console.error('[player] play() rejected:', err)
+    onClipEndCallback?.(id, 'error')
     currentAudio = null
     _playNext()
   })
@@ -79,6 +86,7 @@ function _playNext() {
 export function stopAll() {
   queue = []
   if (currentAudio) {
+    onClipEndCallback?.(currentAudio.clipId, 'stopped')
     currentAudio.onended = null
     currentAudio.onerror = null
     currentAudio.pause()
@@ -91,7 +99,10 @@ export function stopAll() {
 /** Apply the reply-audio switch to both current and future clips. */
 export function setMuted(value) {
   muted = value
-  if (currentAudio) currentAudio.muted = muted
+  if (currentAudio) {
+    currentAudio.muted = muted
+    currentAudio.wasMuted ||= muted
+  }
 }
 
 /** Check whether reply audio is currently playing. */

@@ -50,6 +50,11 @@ button:active:not(:disabled) { transform: scale(.96); }
 #avatar-fallback { font-size: clamp(40px, 9vh, 76px); font-weight: 500; grid-area: 1 / 1; }
 .contact h2 { margin: 26px 0 0; font-size: clamp(26px, 4.5vh, 38px); font-weight: 600; letter-spacing: -.8px; max-width: min(80vw, 560px); overflow-wrap: anywhere; }
 .call-type { margin: 9px 0 0; color: var(--subtle); font-size: 16px; }
+.session-picker { margin-top: 18px; max-width: min(85vw, 420px); width: 100%; text-align: left; }
+.session-picker label { display: block; color: var(--subtle); font-size: 12px; margin-bottom: 6px; }
+.session-picker-row { display: flex; gap: 8px; }
+.session-picker select { min-width: 0; width: 100%; padding: 8px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; font: inherit; font-size: 13px; }
+.session-picker button { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; background: var(--control); font-size: 12px; white-space: nowrap; }
 .call-duration { margin: 12px 0 0; font-size: 24px; font-variant-numeric: tabular-nums; letter-spacing: 1px; }
 .call-bottom { display: flex; flex-direction: column; align-items: center; gap: 20px; width: 100%; }
 .call-status { min-height: 66px; text-align: center; color: var(--subtle); }
