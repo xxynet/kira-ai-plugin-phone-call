@@ -12,10 +12,10 @@ from core.chat.message_utils import MessageChain
 from core.plugin import logger
 from core.utils.tool_utils import BaseTool
 
+from .config import TaskSettings
 from .history import SessionDeletedError, complete_write
 
 TASK_KEY = "phone_call_request"
-TASK_TIMEOUT = 600
 
 
 @dataclass
@@ -31,9 +31,10 @@ class CallTask:
 
 
 class CallBridge:
-    def __init__(self, ctx, calls):
+    def __init__(self, ctx, calls, settings: TaskSettings):
         self.ctx = ctx
         self.calls = calls
+        self.settings = settings
         self.tasks: dict[str, CallTask] = {}
         self.timeouts: dict[str, asyncio.Task] = {}
 
@@ -54,7 +55,7 @@ class CallBridge:
 
     async def _timeout(self, task):
         try:
-            await asyncio.sleep(TASK_TIMEOUT)
+            await asyncio.sleep(self.settings.timeout)
             if task.status in {"pending", "progress"}:
                 self.timeouts.pop(task.id, None)
                 await self.reply(
@@ -107,6 +108,8 @@ class CallBridge:
         )
 
     async def request(self, call, description):
+        if not self.settings.enabled:
+            raise PermissionError("Main-agent delegation is disabled for calls")
         if (
             not isinstance(description, str)
             or not description.strip()
@@ -123,9 +126,10 @@ class CallBridge:
             }:
                 return json.dumps({"request_id": task.id, "status": task.status})
         if (
-            len(existing) >= 32
-            or sum(t.status in {"pending", "progress"} for t in existing) >= 8
-            or len(self.pending_requests(call.session.sid)) >= 8
+            len(existing) >= self.settings.max_total
+            or sum(t.status in {"pending", "progress"} for t in existing)
+            >= self.settings.max_pending
+            or len(self.pending_requests(call.session.sid)) >= self.settings.max_pending
         ):
             raise ValueError("Call task budget reached")
         adapter = self.ctx.adapter_mgr.get_adapter(call.session.adapter_name)
@@ -184,7 +188,7 @@ class CallBridge:
                 return "Result already recorded"
             if task.status in {"needs_input", "completed", "failed"}:
                 raise ValueError("This task already has a final result")
-            if status == "progress" and len(task.replies) >= 16:
+            if status == "progress" and len(task.replies) >= self.settings.max_progress:
                 raise ValueError("Task result budget reached")
             return await complete_write(self._record_reply(task, message, status, key))
 

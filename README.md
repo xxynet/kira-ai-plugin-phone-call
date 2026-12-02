@@ -10,7 +10,7 @@ English | [简体中文](README.zh.md)
 
 ## Requirements
 
-- KiraAI **3.4.0 or later**, with default LLM, STT and TTS models configured.
+- KiraAI **3.4.0 or later**, with LLM, STT and TTS models configured through defaults or the plugin's model selections.
 - A browser with microphone access (HTTPS or localhost).
 - An existing IM session in KiraAI. Subagent sessions and archive-only entries cannot be selected.
 
@@ -40,7 +40,7 @@ The selected session's normal context retention rules still apply. Calls do not 
 
 ## Doing work during a call
 
-The call LLM has one scoped tool:
+By default, the call LLM has one scoped tool:
 
 ```text
 request_main_agent(task) -> {request_id, status: "accepted"}
@@ -71,26 +71,52 @@ Default bounds include 24,000 history input characters, a 40-second summary requ
 
 ## Configuration
 
-| Field | Description |
-|-------|-------------|
-| `system_prompt` | Additional voice-call instructions; leave empty for the default conversational guidance. Persona and recent-message context are added automatically. |
+Settings take effect when the plugin is reloaded. Existing configurations containing only `system_prompt` retain all previous defaults. Empty model selections keep the linked-session/global defaults; an unavailable explicit selection reports an error. Invalid types, non-finite timeouts and out-of-range values are rejected when loading the plugin.
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `system_prompt` | `null` | Appended to the built-in call guidance. Leave empty for the default; persona and enabled history summary are added automatically. |
+| `models.llm` | `null` | Leave empty to use the linked session LLM, or the global default when unset. Does not change the main agent model. |
+| `models.summary` | `null` | Leave empty to use the linked session LLM independently of the call LLM selection. Used only when history summaries are enabled. |
+| `models.stt` | `null` | Leave empty to use the global default STT model. |
+| `models.tts` | `null` | Leave empty to use the global default TTS model. Voice and provider parameters follow that model configuration. |
+| `history.enabled` | `true` | Disable to skip reading and summarizing history while dialing. Voice-call messages are still saved. |
+| `history.message_limit` | `100` | 1–200 most recent archive records, including notices that are skipped from the summary. |
+| `history.input_chars` | `24000` | 1,000–100,000 characters. Keeps the most recent history within this input budget. |
+| `history.summary_target_chars` | `1200` | 100–8,000 characters requested from the model; must not exceed the hard summary limit. |
+| `history.summary_max_chars` | `4000` | 100–16,000 characters. Model output beyond this limit is truncated before insertion into the call context. |
+| `conversation.max_turns` | `12` | 1–100 complete local turns; older turns are evicted. Session archives remain stored. |
+| `conversation.context_chars` | `48000` | 1,000–200,000 characters. Before each reply, evict complete old turns until previous-turn content fits; excludes the system prompt and current input. |
+| `conversation.max_steps` | `4` | 1–12 model steps per voice turn, including the final spoken reply. One step leaves no tool step before the final reply. |
+| `conversation.tools_per_step` | `2` | 1–8 calls per model step. The call exposes only the scoped delegation tool when enabled. |
+| `tasks.enabled` | `true` | Expose request_main_agent to the call LLM. Disabling removes that tool and rejects direct delegation. |
+| `tasks.timeout` | `600` | 0.1–3,600 seconds after handoff. Timeout reports unconfirmed completion; it does not cancel or repeat main-agent actions. |
+| `tasks.max_pending` | `8` | 1–32 pending/progress tasks per call and per linked session; must not exceed the total-task limit. |
+| `tasks.max_total` | `32` | 1–128 accepted tasks per call, including completed tasks. |
+| `tasks.max_progress` | `16` | 1–100 distinct progress replies per task; one final result or question is still permitted. |
+| `timeouts.summary` | `40` | 0.1–300 seconds for the summary model request. |
+| `timeouts.preparation` | `55` | 0.1–600 seconds for persona loading, history retrieval and summary generation together. |
+| `timeouts.turn` | `100` | 0.1–600 seconds for one complete voice-agent turn. |
+| `timeouts.stt` | `30` | 0.1–300 seconds for each STT request, within the whole-turn deadline. |
+| `timeouts.tts` | `40` | 0.1–300 seconds for each TTS request, within the whole-turn deadline. |
+| `timeouts.reconnect` | `30` | 0–300 seconds to reconnect to the same call. Zero closes the call immediately after disconnect. Explicit hangup always ends it. |
 
 ## Development and verification
 
-Backend modules are split into `main.py` (transport/hooks), `call.py` (call worker), `history.py` (summary/archive/context), and `bridge.py` (task handoff/tools). Browser JavaScript is split under `web/js/`.
+Backend modules are split into `main.py` (transport/hooks), `call.py` (call worker), `history.py` (summary/archive/context), `bridge.py` (task handoff/tools), and `config.py` (validated settings/model selection). Browser JavaScript is split under `web/js/`.
 
 Run in a KiraAI checkout with its test dependencies installed, from the KiraAI repository root:
 
 ```bash
-python -m pytest data/plugins/kira-ai-plugin-phone-call/tests/test_calls.py -q
+python -m pytest data/plugins/kira-ai-plugin-phone-call/tests/test_calls.py data/plugins/kira-ai-plugin-phone-call/tests/test_config.py -q
 ```
 
 From the plugin directory:
 
 ```bash
 node --test tests/test_web.mjs tests/test_app.mjs
-ruff check main.py call.py history.py bridge.py tests/conftest.py tests/test_calls.py
-ruff format --check main.py call.py history.py bridge.py tests/conftest.py tests/test_calls.py
+ruff check main.py call.py history.py bridge.py config.py tests/conftest.py tests/test_calls.py tests/test_config.py
+ruff format --check main.py call.py history.py bridge.py config.py tests/conftest.py tests/test_calls.py tests/test_config.py
 ```
 
 The checks use an isolated SQLite database, real KiraAI agent executors/workflow and mocked model/media services. They cover linked archives/context, dialing readiness, microphone and playback controls, same-call reconnects, scoped tools, result queuing, late results, cancellation and deduplication. They do not validate real provider quality, hardware, or end-to-end call latency.

@@ -12,13 +12,15 @@ from core.prompt_manager import Prompt
 
 from .bridge import CallBridge, ReplyToCallTool
 from .call import CallSession
+from .config import CallSettings
 
 
 class PhoneCallPlugin(BasePlugin):
     def __init__(self, ctx, cfg: dict):
         super().__init__(ctx, cfg)
+        self.settings = CallSettings.model_validate(cfg)
         self.calls: dict[str, CallSession] = {}
-        self.bridge = CallBridge(ctx, self.calls)
+        self.bridge = CallBridge(ctx, self.calls, self.settings.tasks)
 
     async def initialize(self):
         logger.info("[phone-call] plugin initialized")

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from phone_call_under_test import call as call_module
 from phone_call_under_test.bridge import TASK_KEY, ReplyToCallTool
+from phone_call_under_test.config import TaskSettings
 from phone_call_under_test.history import complete_write, summarize
 
 from core.agent.tool import ToolSet
@@ -252,8 +253,6 @@ async def test_terminal_reply_survives_exhausted_progress_budget(plugin, call, s
 async def test_cleanup_can_finalize_after_exhausted_progress_budget(
     plugin, call, monkeypatch, finalizer
 ):
-    from phone_call_under_test import bridge as bridge_module
-
     request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
     for index in range(16):
         await plugin.bridge.reply(
@@ -263,7 +262,7 @@ async def test_cleanup_can_finalize_after_exhausted_progress_budget(
         timer = plugin.bridge.timeouts.pop(request_id)
         timer.cancel()
         await asyncio.gather(timer, return_exceptions=True)
-        monkeypatch.setattr(bridge_module, "TASK_TIMEOUT", 0)
+        monkeypatch.setattr(plugin.bridge, "settings", TaskSettings(timeout=0.1))
         await plugin.bridge._timeout(plugin.bridge.tasks[request_id])
     else:
         await plugin.bridge.shutdown()
@@ -324,7 +323,7 @@ async def test_dialing_waits_for_summary_and_hangup_cancels_preparation(
     summarizing = asyncio.Event()
     blocked = asyncio.Event()
 
-    async def summary(*_):
+    async def summary(*_, **_kwargs):
         summarizing.set()
         await blocked.wait()
 
@@ -531,9 +530,7 @@ async def test_late_task_result_does_not_restore_a_deleted_session(plugin, call)
 async def test_missing_task_result_expires_without_claiming_action_failure(
     plugin, call, monkeypatch
 ):
-    from phone_call_under_test import bridge as bridge_module
-
-    monkeypatch.setattr(bridge_module, "TASK_TIMEOUT", 0.01)
+    monkeypatch.setattr(plugin.bridge, "settings", TaskSettings(timeout=0.1))
     request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
     await until(lambda: plugin.bridge.tasks[request_id].status == "failed")
     assert "Work may still be running" in call.results[0]
