@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 
-test('dialing stays pending until summary readiness, then resumes the same call after reconnect', async () => {
+test('call readiness, microphone muting and reconnect preserve delivery state', async (t) => {
   const nodes = new Map()
   const element = (id) => {
     if (!nodes.has(id)) nodes.set(id, {
@@ -32,6 +32,8 @@ test('dialing stays pending until summary readiness, then resumes the same call 
   let onUtterance
   let onActivity
   let listening = false
+  let playing = false
+  let captureMuted = false
   globalThis.window = {
     PluginPageContext:{ready:async () => ({locale:'zh', isDark:false}), onContext() {}},
     addEventListener() {},
@@ -44,12 +46,12 @@ test('dialing stays pending until summary readiness, then resumes the same call 
       sendAudio() {}, disconnect() { connected = false },
     },
     recorder:{
-      init:async () => true, setMuted() {},
+      init:async () => true, setMuted(value) { captureMuted = value },
       start(utterance, activity) { onUtterance = utterance; onActivity = activity },
       setListening(value) { listening = value }, isListening:() => listening,
       dispose:async () => { listening = false },
     },
-    player:{onStateChange() {}, isPlaying:() => false, stopAll() {}, setMuted() {}, enqueue() {}},
+    player:{onStateChange() {}, isPlaying:() => playing, stopAll() {}, setMuted() {}, enqueue() {}},
     i18n:{setLocale() {}, t:key => key},
     persona:{loadPersona:async () => ({name:'Fixture', id:null}), loadPersonaAvatar:async () => null},
     sessions:{loadSessions:async () => [{id:'chat:dm:user', title:'Alice'}]},
@@ -79,6 +81,39 @@ test('dialing stays pending until summary readiness, then resumes the same call 
     onMessage({type:'ready', busy:false})
     assert.equal(element('status-text').textContent, 'listening')
     assert.equal(listening, true)
+    await t.test('muting cancels speech capture and allows task replies without sending microphone audio', async () => {
+      onActivity('speech')
+      element('btn-mute').handlers.click()
+      assert.equal(captureMuted, true)
+      assert.equal(listening, false)
+      assert.deepEqual(controls.at(-1), {type:'availability', available:true})
+      const count = controls.length
+      await onUtterance(new Blob(['discarded voice'], {type:'audio/mp4'}))
+      assert.equal(controls.length, count)
+      element('btn-mute').handlers.click()
+      assert.equal(captureMuted, false)
+      assert.equal(listening, true)
+    })
+    await t.test('muting does not release availability while processing or playing a reply', () => {
+      onMessage({type:'status', state:'thinking'})
+      let count = controls.length
+      element('btn-mute').handlers.click()
+      assert.equal(controls.length, count)
+      assert.equal(listening, false)
+      element('btn-mute').handlers.click()
+      assert.equal(controls.length, count)
+      playing = true
+      onMessage({type:'status', state:'idle'})
+      count = controls.length
+      element('btn-mute').handlers.click()
+      assert.equal(controls.length, count)
+      assert.equal(listening, false)
+      element('btn-mute').handlers.click()
+      assert.equal(controls.length, count)
+      playing = false
+      onMessage({type:'status', state:'idle'})
+      assert.equal(listening, true)
+    })
     onActivity('speech')
     assert.deepEqual(controls.at(-1), {type:'availability', available:false})
     await onUtterance(new Blob(['voice'], {type:'audio/mp4'}))

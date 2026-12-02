@@ -46,6 +46,8 @@ class CallSession:
         self.available = False
         self.closed_at = 0
         self.ws = None
+        self.outbox = deque()
+        self.send_lock = asyncio.Lock()
         self.worker = None
         self.disconnect_timer = None
         self.wake = asyncio.Event()
@@ -58,26 +60,41 @@ class CallSession:
         self.system_text = ""
 
     async def send(self, data):
-        if self.ws is not None:
-            try:
-                await self.ws.send_json(data)
-            except (RuntimeError, OSError, WebSocketDisconnect) as exc:
-                logger.warning("[phone-call] unable to send call frame: %s", exc)
-                self.detach()
+        async with self.send_lock:
+            self.outbox.append(data)
+            await self._flush_outbox()
+
+    async def _send_frame(self, data):
+        if self.ws is None:
+            return False
+        try:
+            await self.ws.send_json(data)
+            return True
+        except (RuntimeError, OSError, WebSocketDisconnect) as exc:
+            logger.warning("[phone-call] unable to send call frame: %s", exc)
+            self.detach()
+            return False
+
+    async def _flush_outbox(self):
+        # Callers hold send_lock so reattachment cannot interleave with delivery.
+        while self.outbox and await self._send_frame(self.outbox[0]):
+            self.outbox.popleft()
 
     async def attach(self, ws):
-        if self.ws is not None:
-            raise ValueError("This call already has an active connection")
-        if self.disconnect_timer:
-            self.disconnect_timer.cancel()
-            self.disconnect_timer = None
-        self.ws = ws
-        self.available = False
-        await self.send(
-            {"type": "bound", "call_id": self.id, "session_id": self.session.sid}
-        )
-        if self.ready:
-            await self.send({"type": "ready", "busy": self.busy})
+        async with self.send_lock:
+            if self.ws is not None:
+                raise ValueError("This call already has an active connection")
+            if self.disconnect_timer:
+                self.disconnect_timer.cancel()
+                self.disconnect_timer = None
+            self.ws = ws
+            self.available = False
+            if await self._send_frame(
+                {"type": "bound", "call_id": self.id, "session_id": self.session.sid}
+            ):
+                if self.ready:
+                    await self._send_frame({"type": "ready", "busy": self.busy})
+                await self._flush_outbox()
         if self.worker is None:
             self.worker = asyncio.create_task(self.run(), name=f"phone-call:{self.id}")
         self.wake.set()
@@ -106,6 +123,8 @@ class CallSession:
             with contextlib.suppress(asyncio.CancelledError):
                 await self.worker
         await self._finish_pending()
+
+        self.outbox.clear()
 
     async def _finish_pending(self):
         async with self.playback_lock:

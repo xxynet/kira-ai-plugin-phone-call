@@ -184,7 +184,7 @@ class CallBridge:
                 return "Result already recorded"
             if task.status in {"needs_input", "completed", "failed"}:
                 raise ValueError("This task already has a final result")
-            if len(task.replies) >= 16:
+            if status == "progress" and len(task.replies) >= 16:
                 raise ValueError("Task result budget reached")
             return await complete_write(self._record_reply(task, message, status, key))
 

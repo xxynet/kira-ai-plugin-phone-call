@@ -226,6 +226,55 @@ async def test_background_task_can_reply_in_a_later_main_agent_turn(plugin, call
     assert len(call.results) == 2
 
 
+@pytest.mark.parametrize("status", ["completed", "needs_input", "failed"])
+async def test_terminal_reply_survives_exhausted_progress_budget(plugin, call, status):
+    request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    for index in range(16):
+        await plugin.bridge.reply(
+            call.session.sid, request_id, f"progress {index}", "progress"
+        )
+    with pytest.raises(ValueError, match="budget"):
+        await plugin.bridge.reply(
+            call.session.sid, request_id, "extra progress", "progress"
+        )
+    await plugin.bridge.reply(call.session.sid, request_id, "final result", status)
+    await plugin.bridge.reply(call.session.sid, request_id, "final result", status)
+    assert plugin.bridge.tasks[request_id].status == status
+    assert not plugin.bridge.pending_requests(call.session.sid)
+    assert request_id not in plugin.bridge.timeouts
+    assert len(call.results) == 17
+    records = await call.ctx.message_history.list_messages(call.session.sid)
+    assert len(records.messages) == 17
+    assert "final result" in records.messages[0].chain[0].text
+
+
+@pytest.mark.parametrize("finalizer", ["timeout", "shutdown"])
+async def test_cleanup_can_finalize_after_exhausted_progress_budget(
+    plugin, call, monkeypatch, finalizer
+):
+    from phone_call_under_test import bridge as bridge_module
+
+    request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    for index in range(16):
+        await plugin.bridge.reply(
+            call.session.sid, request_id, f"progress {index}", "progress"
+        )
+    if finalizer == "timeout":
+        timer = plugin.bridge.timeouts.pop(request_id)
+        timer.cancel()
+        await asyncio.gather(timer, return_exceptions=True)
+        monkeypatch.setattr(bridge_module, "TASK_TIMEOUT", 0)
+        await plugin.bridge._timeout(plugin.bridge.tasks[request_id])
+    else:
+        await plugin.bridge.shutdown()
+    assert plugin.bridge.tasks[request_id].status == "failed"
+    assert not plugin.bridge.pending_requests(call.session.sid)
+    assert not plugin.bridge.timeouts
+    assert len(call.results) == 17
+    records = await call.ctx.message_history.list_messages(call.session.sid)
+    assert "unconfirmed" in records.messages[0].chain[0].text
+
+
 async def test_real_voice_tool_loop_delegates_without_waiting_for_main_agent(
     plugin, call, monkeypatch
 ):
@@ -322,6 +371,93 @@ async def test_reconnect_keeps_call_identity_summary_and_context(call, monkeypat
     assert socket.frames[1]["type"] == "ready"
     assert call.turns[0][0].content == "previous call turn"
     summary.assert_awaited_once()
+
+
+@pytest.mark.parametrize("phase", ["llm", "tts"])
+async def test_reconnect_delivers_task_reply_generated_while_disconnected(
+    plugin, call, monkeypatch, phase
+):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def model_reply(*_):
+        if phase == "llm":
+            entered.set()
+            await release.wait()
+        return LLMResponse("Your task is complete.")
+
+    async def speech_reply(**_):
+        if phase == "tts":
+            entered.set()
+            await release.wait()
+        return Record("data:audio/mpeg;base64,Zml4dHVyZQ==")
+
+    monkeypatch.setattr(call_module, "summarize", AsyncMock(return_value="facts"))
+    tts = AsyncMock(side_effect=speech_reply)
+    monkeypatch.setattr(call_module, "text_to_speech", tts)
+    plugin.test_model.chat.side_effect = model_reply
+    first = Socket()
+    await call.attach(first)
+    await until(lambda: call.ready)
+    call.results.append("Delegated task completed")
+    call.available = True
+    call.wake.set()
+    await asyncio.wait_for(entered.wait(), 3)
+    call.detach()
+    release.set()
+    await until(lambda: not call.busy)
+    assert call.outbox and not call.results
+    assert not any(frame["type"] == "audio" for frame in first.frames)
+    resumed = Socket()
+    await call.attach(resumed)
+    assert [frame["type"] for frame in resumed.frames[:2]] == ["bound", "ready"]
+    transcripts = [
+        frame
+        for frame in first.frames + resumed.frames
+        if frame["type"] == "transcript"
+    ]
+    assert [frame["text"] for frame in transcripts] == ["Your task is complete."]
+    audio = next(frame for frame in resumed.frames if frame["type"] == "audio")
+    assert audio["data"] == "Zml4dHVyZQ=="
+    assert resumed.frames[-1] == {"type": "status", "state": "idle"}
+    assert not call.outbox
+    plugin.test_model.chat.assert_awaited_once()
+    tts.assert_awaited_once()
+    await call.finish_playback(audio["id"], "ended")
+    assert (await call.ctx.message_history.get_message(audio["id"])).status == "sent"
+    call.detach()
+    again = Socket()
+    await call.attach(again)
+    assert [frame["type"] for frame in again.frames] == ["bound", "ready"]
+
+
+async def test_failed_socket_send_is_retried_in_order_on_reattachment(
+    call, monkeypatch
+):
+    monkeypatch.setattr(call_module, "summarize", AsyncMock(return_value="facts"))
+    socket = Socket()
+    await call.attach(socket)
+    await until(lambda: call.ready)
+    socket.send_json = AsyncMock(side_effect=OSError("disconnected during send"))
+    transcript = {"type": "transcript", "role": "assistant", "text": "result"}
+    audio = {
+        "type": "audio",
+        "id": "clip",
+        "data": "Zml4dHVyZQ==",
+        "mime": "audio/mpeg",
+    }
+    await call.send(transcript)
+    await call.send(audio)
+    assert call.ws is None
+    assert list(call.outbox) == [transcript, audio]
+    resumed = Socket()
+    await call.attach(resumed)
+    assert resumed.frames[2:] == [transcript, audio]
+    assert not call.outbox
+    call.detach()
+    await call.send(transcript)
+    await call.close()
+    assert not call.outbox
 
 
 async def test_clear_resets_only_the_call_and_keeps_selected_session_records(call):

@@ -407,7 +407,7 @@ async function init() {
     micMuted = !micMuted
     recorder.setMuted(micMuted)
     if (micMuted) pauseListening()
-    else resumeListening()
+    resumeListening()
     render()
   })
   $('btn-speaker').addEventListener('click', () => {
