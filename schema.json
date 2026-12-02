@@ -1,9 +1,376 @@
 {
     "system_prompt": {
-        "name": "System Prompt",
         "type": "textarea",
         "default": null,
-        "hint": "Custom system prompt for voice calls. Leave empty to use the default persona.",
-        "rows": 6
+        "name": "Additional call instructions",
+        "hint": "Appended to the built-in call guidance. Leave empty for the default; persona and enabled history summary are added automatically.",
+        "locales": {
+            "zh": {
+                "name": "附加通话指令",
+                "hint": "追加到内置通话指令后。留空使用默认指令；自动加入人设和已启用的近期消息摘要。"
+            }
+        }
+    },
+    "models": {
+        "type": "section",
+        "name": "Call models",
+        "hint": "Choose existing KiraAI models. Empty selections use the defaults below; unavailable explicit selections report an error.",
+        "locales": {
+            "zh": {
+                "name": "通话模型",
+                "hint": "选择 KiraAI 中已有的模型。留空按下方说明使用默认模型；显式选择的模型不可用时报告错误。"
+            }
+        },
+        "collapsed": false,
+        "fields": {
+            "llm": {
+                "type": "model_select",
+                "default": null,
+                "name": "Call LLM",
+                "hint": "Leave empty to use the linked session LLM, or the global default when unset. Does not change the main agent model.",
+                "locales": {
+                    "zh": {
+                        "name": "通话 LLM",
+                        "hint": "留空使用关联会话的 LLM，未设置时使用全局默认。不改变主代理模型。"
+                    }
+                },
+                "model_type": "llm"
+            },
+            "summary": {
+                "type": "model_select",
+                "default": null,
+                "name": "History summary LLM",
+                "hint": "Leave empty to use the linked session LLM independently of the call LLM selection. Used only when history summaries are enabled.",
+                "locales": {
+                    "zh": {
+                        "name": "近期消息摘要 LLM",
+                        "hint": "留空使用关联会话的 LLM，与通话 LLM 的选择相互独立；仅在启用近期消息摘要时使用。"
+                    }
+                },
+                "model_type": "llm"
+            },
+            "stt": {
+                "type": "model_select",
+                "default": null,
+                "name": "Speech recognition model",
+                "hint": "Leave empty to use the global default STT model.",
+                "locales": {
+                    "zh": {
+                        "name": "语音识别模型",
+                        "hint": "留空使用全局默认 STT 模型。"
+                    }
+                },
+                "model_type": "stt"
+            },
+            "tts": {
+                "type": "model_select",
+                "default": null,
+                "name": "Speech synthesis model",
+                "hint": "Leave empty to use the global default TTS model. Voice and provider parameters follow that model configuration.",
+                "locales": {
+                    "zh": {
+                        "name": "语音合成模型",
+                        "hint": "留空使用全局默认 TTS 模型。音色等服务商参数沿用所选模型配置。"
+                    }
+                },
+                "model_type": "tts"
+            }
+        }
+    },
+    "history": {
+        "type": "section",
+        "name": "Recent-message summary",
+        "hint": "Prepared once while dialing. Does not control archive writes or session context retention.",
+        "locales": {
+            "zh": {
+                "name": "近期消息摘要",
+                "hint": "拨号时生成一次，不控制通话消息归档和关联会话上下文保留。"
+            }
+        },
+        "collapsed": false,
+        "fields": {
+            "enabled": {
+                "type": "switch",
+                "default": true,
+                "name": "Summarize recent messages",
+                "hint": "Disable to skip reading and summarizing history while dialing. Voice-call messages are still saved.",
+                "locales": {
+                    "zh": {
+                        "name": "启用近期消息摘要",
+                        "hint": "关闭后拨号时不读取和总结历史；通话消息仍然保存。"
+                    }
+                }
+            },
+            "message_limit": {
+                "type": "integer",
+                "default": 100,
+                "name": "Recent message count",
+                "hint": "1–200 most recent archive records, including notices that are skipped from the summary.",
+                "locales": {
+                    "zh": {
+                        "name": "近期消息条数",
+                        "hint": "读取最近 1–200 条存档记录，其中内部通知会跳过，不加入摘要。"
+                    }
+                }
+            },
+            "input_chars": {
+                "type": "integer",
+                "default": 24000,
+                "name": "History input character budget",
+                "hint": "1,000–100,000 characters. Keeps the most recent history within this input budget.",
+                "locales": {
+                    "zh": {
+                        "name": "历史输入字符预算",
+                        "hint": "1,000–100,000 字符，优先保留预算内的最近消息。"
+                    }
+                }
+            },
+            "summary_target_chars": {
+                "type": "integer",
+                "default": 1200,
+                "name": "Summary target characters",
+                "hint": "100–8,000 characters requested from the model; must not exceed the hard summary limit.",
+                "locales": {
+                    "zh": {
+                        "name": "摘要目标字符数",
+                        "hint": "要求模型使用 100–8,000 字符以内的摘要，不得大于摘要硬上限。"
+                    }
+                }
+            },
+            "summary_max_chars": {
+                "type": "integer",
+                "default": 4000,
+                "name": "Summary hard character limit",
+                "hint": "100–16,000 characters. Model output beyond this limit is truncated before insertion into the call context.",
+                "locales": {
+                    "zh": {
+                        "name": "摘要字符硬上限",
+                        "hint": "100–16,000 字符；模型输出超过此值时，在加入通话上下文前截断。"
+                    }
+                }
+            }
+        }
+    },
+    "conversation": {
+        "type": "section",
+        "name": "Call context and agent limits",
+        "hint": "These limits affect only the independent voice agent, not the linked main agent.",
+        "locales": {
+            "zh": {
+                "name": "通话上下文与代理限额",
+                "hint": "这些限额只影响独立通话代理，不改变关联会话主代理的配置。"
+            }
+        },
+        "collapsed": true,
+        "fields": {
+            "max_turns": {
+                "type": "integer",
+                "default": 12,
+                "name": "Retained call turns",
+                "hint": "1–100 complete local turns; older turns are evicted. Session archives remain stored.",
+                "locales": {
+                    "zh": {
+                        "name": "保留通话轮数",
+                        "hint": "本地保留 1–100 个完整轮次，淘汰旧轮次不删除会话存档。"
+                    }
+                }
+            },
+            "context_chars": {
+                "type": "integer",
+                "default": 48000,
+                "name": "Previous-turn character budget",
+                "hint": "1,000–200,000 characters. Before each reply, evict complete old turns until previous-turn content fits; excludes the system prompt and current input.",
+                "locales": {
+                    "zh": {
+                        "name": "已有轮次字符预算",
+                        "hint": "1,000–200,000 字符；每次回复前按完整旧轮次淘汰已有正文，不包含系统提示和本轮输入。"
+                    }
+                }
+            },
+            "max_steps": {
+                "type": "integer",
+                "default": 4,
+                "name": "Maximum model steps",
+                "hint": "1–12 model steps per voice turn, including the final spoken reply. One step leaves no tool step before the final reply.",
+                "locales": {
+                    "zh": {
+                        "name": "模型最大执行步数",
+                        "hint": "每轮语音最多 1–12 个模型步骤，包含最终回复；设为 1 时最终回复前没有工具步骤。"
+                    }
+                }
+            },
+            "tools_per_step": {
+                "type": "integer",
+                "default": 2,
+                "name": "Tool calls per step",
+                "hint": "1–8 calls per model step. The call exposes only the scoped delegation tool when enabled.",
+                "locales": {
+                    "zh": {
+                        "name": "每步工具调用上限",
+                        "hint": "每个模型步骤最多 1–8 次工具调用；开启任务交接时仅提供绑定会话的委托工具。"
+                    }
+                }
+            }
+        }
+    },
+    "tasks": {
+        "type": "section",
+        "name": "Main-agent delegation",
+        "hint": "Delegate work to the selected session. Final results remain allowed after the progress budget is exhausted.",
+        "locales": {
+            "zh": {
+                "name": "主代理任务交接",
+                "hint": "将任务交给所选会话；进度限额用尽后仍允许最终结果回传。"
+            }
+        },
+        "collapsed": true,
+        "fields": {
+            "enabled": {
+                "type": "switch",
+                "default": true,
+                "name": "Allow main-agent tasks",
+                "hint": "Expose request_main_agent to the call LLM. Disabling removes that tool and rejects direct delegation.",
+                "locales": {
+                    "zh": {
+                        "name": "允许委托主代理任务",
+                        "hint": "向通话 LLM 提供 request_main_agent；关闭后移除该工具，并拒绝直接委托。"
+                    }
+                }
+            },
+            "timeout": {
+                "type": "float",
+                "default": 600,
+                "name": "Task result deadline (seconds)",
+                "hint": "0.1–3,600 seconds after handoff. Timeout reports unconfirmed completion; it does not cancel or repeat main-agent actions.",
+                "locales": {
+                    "zh": {
+                        "name": "任务结果等待时间（秒）",
+                        "hint": "交接后等待 0.1–3,600 秒；超时表示完成情况未确认，不取消或重复主代理动作。"
+                    }
+                }
+            },
+            "max_pending": {
+                "type": "integer",
+                "default": 8,
+                "name": "Maximum pending tasks",
+                "hint": "1–32 pending/progress tasks per call and per linked session; must not exceed the total-task limit.",
+                "locales": {
+                    "zh": {
+                        "name": "最大待办任务数",
+                        "hint": "每通电话及每个关联会话最多 1–32 个待处理/进行中任务，不得超过任务总数上限。"
+                    }
+                }
+            },
+            "max_total": {
+                "type": "integer",
+                "default": 32,
+                "name": "Total tasks per call",
+                "hint": "1–128 accepted tasks per call, including completed tasks.",
+                "locales": {
+                    "zh": {
+                        "name": "每通电话任务总数上限",
+                        "hint": "每通电话累计接受 1–128 个任务，已完成任务也计入。"
+                    }
+                }
+            },
+            "max_progress": {
+                "type": "integer",
+                "default": 16,
+                "name": "Progress updates per task",
+                "hint": "1–100 distinct progress replies per task; one final result or question is still permitted.",
+                "locales": {
+                    "zh": {
+                        "name": "每个任务进度回传上限",
+                        "hint": "每个任务允许 1–100 条不同的进度回传；达到上限仍允许一次最终结果或提问。"
+                    }
+                }
+            }
+        }
+    },
+    "timeouts": {
+        "type": "section",
+        "name": "Call timeouts (seconds)",
+        "hint": "The preparation deadline caps summary work; the whole-turn deadline caps STT, model steps, tools and TTS together. Provider timeouts may be shorter.",
+        "locales": {
+            "zh": {
+                "name": "通话超时（秒）",
+                "hint": "拨号准备总超时约束摘要过程；单轮总超时共同约束 STT、模型步骤、工具和 TTS。服务商自身超时可能更短。"
+            }
+        },
+        "collapsed": true,
+        "fields": {
+            "summary": {
+                "type": "float",
+                "default": 40,
+                "name": "Summary request timeout",
+                "hint": "0.1–300 seconds for the summary model request.",
+                "locales": {
+                    "zh": {
+                        "name": "摘要请求超时",
+                        "hint": "摘要模型请求等待 0.1–300 秒。"
+                    }
+                }
+            },
+            "preparation": {
+                "type": "float",
+                "default": 55,
+                "name": "Dial preparation deadline",
+                "hint": "0.1–600 seconds for persona loading, history retrieval and summary generation together.",
+                "locales": {
+                    "zh": {
+                        "name": "拨号准备总超时",
+                        "hint": "读取人设、历史和生成摘要合计等待 0.1–600 秒。"
+                    }
+                }
+            },
+            "turn": {
+                "type": "float",
+                "default": 100,
+                "name": "Whole voice-turn deadline",
+                "hint": "0.1–600 seconds for one complete voice-agent turn.",
+                "locales": {
+                    "zh": {
+                        "name": "单轮通话总超时",
+                        "hint": "一轮完整语音代理执行最多等待 0.1–600 秒。"
+                    }
+                }
+            },
+            "stt": {
+                "type": "float",
+                "default": 30,
+                "name": "Speech recognition timeout",
+                "hint": "0.1–300 seconds for each STT request, within the whole-turn deadline.",
+                "locales": {
+                    "zh": {
+                        "name": "语音识别超时",
+                        "hint": "每次 STT 请求等待 0.1–300 秒，同时受单轮总超时约束。"
+                    }
+                }
+            },
+            "tts": {
+                "type": "float",
+                "default": 40,
+                "name": "Speech synthesis timeout",
+                "hint": "0.1–300 seconds for each TTS request, within the whole-turn deadline.",
+                "locales": {
+                    "zh": {
+                        "name": "语音合成超时",
+                        "hint": "每次 TTS 请求等待 0.1–300 秒，同时受单轮总超时约束。"
+                    }
+                }
+            },
+            "reconnect": {
+                "type": "float",
+                "default": 30,
+                "name": "Disconnect grace period",
+                "hint": "0–300 seconds to reconnect to the same call. Zero closes the call immediately after disconnect. Explicit hangup always ends it.",
+                "locales": {
+                    "zh": {
+                        "name": "断线重连宽限时间",
+                        "hint": "意外断线后允许 0–300 秒重连原通话；0 表示立即结束。主动挂断始终立即结束。"
+                    }
+                }
+            }
+        }
     }
 }
