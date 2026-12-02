@@ -177,6 +177,69 @@ test('microphone mute disables the track and discards a pending utterance; dispo
   }
 })
 
+test('speech confirmed at the idle rotation boundary stays captured and submits after silence', async () => {
+  const originalPerformance = globalThis.performance
+  let now = 1
+  let rms = 0
+  let detectVoice
+  const recordings = []
+  const activities = []
+  const utterances = []
+  const track = {stop() {}}
+  const stream = {active:true, getTracks:() => [track], getAudioTracks:() => [track]}
+  class FakeRecorder {
+    static isTypeSupported() { return true }
+    constructor() { this.state = 'inactive'; this.mimeType = 'audio/webm'; recordings.push(this) }
+    start() { this.state = 'recording' }
+    stop() { this.state = 'inactive' }
+  }
+  globalThis.performance = {now:() => now}
+  globalThis.MediaRecorder = FakeRecorder
+  Object.defineProperty(globalThis, 'navigator', {configurable:true, value:{mediaDevices:{getUserMedia:async () => stream}}})
+  globalThis.window = {
+    MediaRecorder:FakeRecorder,
+    setInterval(fn) { detectVoice = fn; return 0 },
+    AudioContext:class {
+      state = 'running'
+      async resume() {}
+      async close() { this.state = 'closed' }
+      createMediaStreamSource() { return {connect() {}} }
+      createAnalyser() { return {fftSize:2048, getFloatTimeDomainData(samples) { samples.fill(rms) }} }
+    },
+  }
+  let recorder
+  try {
+    recorder = await fresh('recorder')
+    assert.equal(await recorder.init(), true)
+    recorder.start(blob => utterances.push(blob), activity => activities.push(activity))
+    now = 3001; detectVoice()
+    assert.equal(recordings[0].state, 'inactive')
+    recordings[0].ondataavailable({data:new Blob(['idle segment'])})
+    recordings[0].onstop()
+    assert.deepEqual(activities, [])
+    assert.equal(utterances.length, 0)
+
+    rms = .12; now = 5901; detectVoice()
+    now = 5951; detectVoice()
+    now = 6001; detectVoice()
+    assert.deepEqual(activities, ['speech'])
+    assert.equal(recordings[1].state, 'recording')
+    assert.equal(recordings.length, 2)
+    rms = 0; now = 6051; detectVoice()
+    now = 6851; detectVoice()
+    assert.deepEqual(activities, ['speech', 'silence'])
+    assert.equal(recordings[1].state, 'inactive')
+    recordings[1].ondataavailable({data:new Blob(['boundary speech'])})
+    recordings[1].onstop()
+    assert.equal(utterances.length, 1)
+    assert.equal(await utterances[0].text(), 'boundary speech')
+    assert.equal(recordings[2].state, 'recording')
+  } finally {
+    await recorder?.dispose()
+    globalThis.performance = originalPerformance
+  }
+})
+
 test('session selection includes IM sessions and uses cookie/token authentication', async () => {
   globalThis.window = {PluginPageContext:{getToken:() => 'fixture'}}
   const requests = []
