@@ -5,9 +5,15 @@ import test from 'node:test'
 
 const root = fileURLToPath(new URL('../web/js/', import.meta.url))
 let serial = 0
+async function moduleUrl(name) {
+  let source = await readFile(root + name + '.js', 'utf8')
+  for (const match of [...source.matchAll(/from '(\.\/([\w-]+)\.js)'/g)]) {
+    source = source.replace(match[1], await moduleUrl(match[2]))
+  }
+  return 'data:text/javascript;base64,' + Buffer.from(source + '\n// ' + serial++).toString('base64')
+}
 async function fresh(name) {
-  const source = await readFile(root + name + '.js', 'utf8')
-  return import('data:text/javascript;base64,' + Buffer.from(source + '\n// ' + serial++).toString('base64'))
+  return import(await moduleUrl(name))
 }
 
 test('all Chinese and English UI keys match and have translations', async () => {
@@ -169,4 +175,142 @@ test('microphone mute disables the track and discards a pending utterance; dispo
   } finally {
     globalThis.performance = originalPerformance
   }
+})
+
+test('speech confirmed at the idle rotation boundary stays captured and submits after silence', async () => {
+  const originalPerformance = globalThis.performance
+  let now = 1
+  let rms = 0
+  let detectVoice
+  const recordings = []
+  const activities = []
+  const utterances = []
+  const track = {stop() {}}
+  const stream = {active:true, getTracks:() => [track], getAudioTracks:() => [track]}
+  class FakeRecorder {
+    static isTypeSupported() { return true }
+    constructor() { this.state = 'inactive'; this.mimeType = 'audio/webm'; recordings.push(this) }
+    start() { this.state = 'recording' }
+    stop() { this.state = 'inactive' }
+  }
+  globalThis.performance = {now:() => now}
+  globalThis.MediaRecorder = FakeRecorder
+  Object.defineProperty(globalThis, 'navigator', {configurable:true, value:{mediaDevices:{getUserMedia:async () => stream}}})
+  globalThis.window = {
+    MediaRecorder:FakeRecorder,
+    setInterval(fn) { detectVoice = fn; return 0 },
+    AudioContext:class {
+      state = 'running'
+      async resume() {}
+      async close() { this.state = 'closed' }
+      createMediaStreamSource() { return {connect() {}} }
+      createAnalyser() { return {fftSize:2048, getFloatTimeDomainData(samples) { samples.fill(rms) }} }
+    },
+  }
+  let recorder
+  try {
+    recorder = await fresh('recorder')
+    assert.equal(await recorder.init(), true)
+    recorder.start(blob => utterances.push(blob), activity => activities.push(activity))
+    now = 3001; detectVoice()
+    assert.equal(recordings[0].state, 'inactive')
+    recordings[0].ondataavailable({data:new Blob(['idle segment'])})
+    recordings[0].onstop()
+    assert.deepEqual(activities, [])
+    assert.equal(utterances.length, 0)
+
+    rms = .12; now = 5901; detectVoice()
+    now = 5951; detectVoice()
+    now = 6001; detectVoice()
+    assert.deepEqual(activities, ['speech'])
+    assert.equal(recordings[1].state, 'recording')
+    assert.equal(recordings.length, 2)
+    rms = 0; now = 6051; detectVoice()
+    now = 6851; detectVoice()
+    assert.deepEqual(activities, ['speech', 'silence'])
+    assert.equal(recordings[1].state, 'inactive')
+    recordings[1].ondataavailable({data:new Blob(['boundary speech'])})
+    recordings[1].onstop()
+    assert.equal(utterances.length, 1)
+    assert.equal(await utterances[0].text(), 'boundary speech')
+    assert.equal(recordings[2].state, 'recording')
+  } finally {
+    await recorder?.dispose()
+    globalThis.performance = originalPerformance
+  }
+})
+
+test('session selection includes IM sessions and uses cookie/token authentication', async () => {
+  globalThis.window = {PluginPageContext:{getToken:() => 'fixture'}}
+  const requests = []
+  globalThis.fetch = async (path, options) => {
+    requests.push({path, options})
+    if (!options.headers) return new Response('', {status:401})
+    return Response.json({sessions:[
+      {id:'chat:dm:alice', internal_id:'alice', kind:'im', session_type:'dm'},
+      {id:'chat:gm:group', internal_id:'group', kind:'im', session_type:'gm'},
+      {id:'chat:dm:archive-only', internal_id:null, kind:'im', session_type:'dm'},
+      {id:'subagent:dm:one', kind:'subagent', session_type:'dm'},
+    ]})
+  }
+  const {loadSessions} = await fresh('sessions')
+  assert.deepEqual((await loadSessions()).map(row => row.id), ['chat:dm:alice', 'chat:gm:group'])
+  assert.equal(requests[0].path, '/api/sessions')
+  assert.equal(requests[1].options.headers.Authorization, 'Bearer fixture')
+})
+
+test('playback acknowledges completed, muted, failed and stopped clips separately', async () => {
+  const clips = []
+  globalThis.Audio = class {
+    constructor() { clips.push(this) }
+    play() { return Promise.resolve() }
+    pause() {}
+  }
+  const player = await fresh('player')
+  const acknowledgements = []
+  player.onStateChange(() => {}, () => {}, (id, state) => acknowledgements.push([id, state]))
+  player.enqueue('one', 'audio/mpeg', 'one')
+  clips[0].onended()
+  player.setMuted(true)
+  player.enqueue('two', 'audio/mpeg', 'two')
+  clips[1].onended()
+  player.enqueue('three', 'audio/mpeg', 'three')
+  clips[2].onerror('fixture decoding failure')
+  player.enqueue('four', 'audio/mpeg', 'four')
+  player.stopAll()
+  assert.deepEqual(acknowledgements, [['one','ended'], ['two','muted'], ['three','error'], ['four','stopped']])
+})
+
+test('WebSocket controls carry call IDs and obsolete sockets cannot affect a new call', async () => {
+  const sockets = []
+  class FakeSocket {
+    static OPEN = 1
+    static CONNECTING = 0
+    readyState = 1
+    sent = []
+    send(data) { this.sent.push(data) }
+    close() { this.readyState = 3 }
+  }
+  globalThis.WebSocket = FakeSocket
+  globalThis.window = {PluginPageContext:{createWebSocket:() => {
+    const socket = new FakeSocket()
+    sockets.push(socket)
+    return socket
+  }}}
+  const manager = await fresh('ws')
+  const states = []
+  manager.connect(() => {}, state => states.push(state))
+  const staleOpen = sockets[0].onopen
+  const staleClose = sockets[0].onclose
+  manager.sendControl('start', {call_id:'call-one'})
+  assert.deepEqual(JSON.parse(sockets[0].sent[0]), {type:'start', call_id:'call-one'})
+  manager.disconnect()
+  manager.connect(() => {}, state => states.push(state))
+  staleOpen()
+  staleClose()
+  assert.deepEqual(states, [])
+  sockets[1].onopen()
+  assert.deepEqual(states, ['connected'])
+  assert.ok(manager.isConnected())
+  manager.disconnect()
 })

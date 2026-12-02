@@ -120,7 +120,7 @@ function _detectVoice() {
       loudSince = null
     }
 
-    if (segmentStartedAt && now - segmentStartedAt >= IDLE_SEGMENT_MS) {
+    if (!speechDetected && segmentStartedAt && now - segmentStartedAt >= IDLE_SEGMENT_MS) {
       _stopSegment(false)
     }
     return

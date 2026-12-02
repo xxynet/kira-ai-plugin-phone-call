@@ -1,0 +1,643 @@
+"""Exercise voice history, real tool loops, task routing and call lifecycle."""
+
+import asyncio
+import json
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+
+import pytest
+from phone_call_under_test import call as call_module
+from phone_call_under_test.bridge import TASK_KEY, ReplyToCallTool
+from phone_call_under_test.history import complete_write, summarize
+
+from core.agent.tool import ToolSet
+from core.chat.message_elements import Record, Text
+from core.chat.message_utils import KiraIMMessage, MessageChain
+from core.chat.session import User
+from core.provider import LLMRequest, LLMResponse
+
+pytestmark = pytest.mark.anyio
+
+
+class Socket:
+    def __init__(self, owner="admin"):
+        self.state = NS(user=owner)
+        self.inbox = asyncio.Queue()
+        self.frames = []
+        self.accept = AsyncMock()
+        self.close = AsyncMock()
+
+    async def receive(self):
+        return await self.inbox.get()
+
+    async def send_json(self, data):
+        self.frames.append(data)
+
+    def control(self, kind, **values):
+        self.inbox.put_nowait(
+            {"type": "websocket.receive", "text": json.dumps({"type": kind, **values})}
+        )
+
+
+async def until(predicate):
+    async def poll():
+        while not predicate():
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(poll(), 3)
+
+
+def task_event(call, task_id):
+    message = NS(is_notice=True, extra={TASK_KEY: task_id})
+    return NS(sid=call.session.sid, session=call.session, messages=[message])
+
+
+async def test_summary_uses_recent_archive_in_chronological_order_without_writing_memory(
+    plugin,
+):
+    for index, text in enumerate(["older fact", "latest question"]):
+        await plugin.ctx.message_history.record_incoming(
+            KiraIMMessage(
+                str(index),
+                "bot",
+                MessageChain([Text(text)]),
+                index,
+                sender=User("user", "Alice"),
+            ),
+            plugin.test_session.sid,
+            "fixture",
+        )
+    result = await summarize(plugin.ctx, plugin.test_session)
+    assert result == "A brief spoken reply"
+    request = plugin.test_model.chat.await_args.args[0]
+    log = request.messages[-1].content
+    assert log.index("older fact") < log.index("latest question")
+    assert request.tool_choice == "none"
+    assert not (
+        await plugin.ctx.session_mgr.get_session(plugin.test_session.sid)
+    ).content
+
+
+async def test_archives_and_memory_have_visible_voice_markers_and_matching_links(call):
+    user_id = await call.history.write("user", "spoken words")
+    reply_id = await call.history.write("assistant", "spoken reply", source="reply")
+    user = await call.ctx.message_history.get_message(user_id)
+    reply = await call.ctx.message_history.get_message(reply_id)
+    assert user.platform == reply.platform == "phone_call"
+    assert user.sender_id == "webui:admin"
+    assert "用户在语音通话中说" in user.chain[0].text
+    assert "不代表已听到" in reply.chain[0].text
+    assert reply.status == "pending"
+    for record in (user, reply):
+        memory = await call.ctx.message_history.get_linked_memory(record)
+        assert memory["_extra"]["call_id"] == call.id
+        assert memory["_extra"]["llm_message_id"] == record.llm_message_id
+        assert call.id in memory["content"]
+
+
+async def test_writes_append_without_overwriting_simultaneous_text_chat(call):
+    await call.ctx.session_mgr.update_memory(
+        call.session.sid, [{"role": "user", "content": "text chat"}]
+    )
+    await call.history.write("user", "phone input")
+    session = await call.ctx.session_mgr.get_session(call.session.sid)
+    assert session.content[0][0]["content"] == "text chat"
+    assert "phone input" in session.content[1][0]["content"]
+
+
+async def test_deleted_session_is_not_recreated_by_a_call(call):
+    await call.ctx.session_mgr.delete_session(call.session.sid)
+    with pytest.raises(ValueError, match="deleted"):
+        await call.history.write("user", "input")
+    assert await call.ctx.session_mgr.get_session(call.session.sid) is None
+
+
+async def test_accepted_write_finishes_when_hangup_cancels_its_caller():
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+    saved = []
+
+    async def write():
+        entered.set()
+        await finish.wait()
+        saved.append("saved")
+
+    task = asyncio.create_task(complete_write(write()))
+    await entered.wait()
+    task.cancel()
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert saved == ["saved"]
+
+
+async def test_handoff_is_immediate_deduplicated_and_injects_a_scoped_reply_tool(
+    plugin, call
+):
+    first = json.loads(await plugin.bridge.request(call, "look up the schedule"))
+    again = json.loads(await plugin.bridge.request(call, "look up the schedule"))
+    assert first["request_id"] == again["request_id"]
+    plugin.ctx.publish_notice.assert_awaited_once()
+    assert "通话任务交接" in plugin.ctx.publish_notice.await_args.args[1][0].text
+    event = task_event(call, first["request_id"])
+    request = LLMRequest(tool_set=ToolSet())
+    await plugin.inject_call_reply(event, request)
+    tool = request.tool_set.get("reply_to_call")
+    assert isinstance(tool, ReplyToCallTool)
+    await tool.execute(event, first["request_id"], "schedule found", "completed")
+    assert "schedule found" in call.results[0]
+    with pytest.raises(PermissionError):
+        await tool.execute(
+            NS(sid="other:dm:user"), first["request_id"], "bad", "completed"
+        )
+    with pytest.raises(PermissionError):
+        await tool.execute(event, "another-task", "bad", "completed")
+
+
+async def test_call_task_requires_the_selected_adapter_permission(plugin, call):
+    capability = plugin.ctx.adapter_mgr.get_adapter("test").get_capability(None)
+    capability.is_allowed.return_value = False
+    with pytest.raises(PermissionError):
+        await plugin.bridge.request(call, "task")
+    plugin.ctx.publish_notice.assert_not_awaited()
+
+
+async def test_late_result_is_saved_to_original_session_and_never_a_new_call(
+    plugin, call
+):
+    request = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    await call.close()
+    from phone_call_under_test.call import CallSession
+
+    new_call = CallSession(plugin, call.session, "admin")
+    plugin.calls[new_call.id] = new_call
+    await plugin.bridge.reply(call.session.sid, request, "late result", "completed")
+    await plugin.bridge.reply(call.session.sid, request, "late result", "completed")
+    assert not call.results and not new_call.results
+    records = await call.ctx.message_history.list_messages(call.session.sid)
+    assert len(records.messages) == 1
+    assert records.messages[0].is_notice
+    assert call.id in records.messages[0].chain[0].text
+    memory = await call.ctx.message_history.get_linked_memory(records.messages[0])
+    assert "非用户发言" in memory["content"]
+
+
+async def test_main_chat_output_suppression_applies_only_to_call_task_turns(
+    plugin, call
+):
+    request = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    event = task_event(call, request)
+    explicit_action = object()
+    actions = [MessageChain([Text("incidental reply")]), explicit_action]
+    await plugin.route_call_output(event, actions)
+    assert actions == [explicit_action]
+    event.messages.append(NS(is_notice=False, extra=None))
+    actions = [MessageChain([Text("normal chat")])]
+    await plugin.route_call_output(event, actions)
+    assert len(actions) == 1
+
+
+async def test_unreported_main_turn_gets_an_explicit_failure(plugin, call):
+    request = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    await plugin.finish_call_tasks(task_event(call, request), None)
+    assert plugin.bridge.tasks[request].status == "failed"
+    assert "unconfirmed" in call.results[0]
+
+
+async def test_background_task_can_reply_in_a_later_main_agent_turn(plugin, call):
+    request_id = json.loads(await plugin.bridge.request(call, "long-running task"))[
+        "request_id"
+    ]
+    await plugin.bridge.reply(
+        call.session.sid, request_id, "Work started in the background", "progress"
+    )
+    await plugin.finish_call_tasks(task_event(call, request_id), None)
+    assert plugin.bridge.tasks[request_id].status == "progress"
+    later_event = NS(
+        sid=call.session.sid,
+        session=call.session,
+        messages=[NS(is_notice=True, extra=None)],
+    )
+    request = LLMRequest(tool_set=ToolSet())
+    await plugin.inject_call_reply(later_event, request)
+    tool = request.tool_set.get("reply_to_call")
+    await tool.execute(later_event, request_id, "Background work finished", "completed")
+    assert plugin.bridge.tasks[request_id].status == "completed"
+    assert len(call.results) == 2
+
+
+@pytest.mark.parametrize("status", ["completed", "needs_input", "failed"])
+async def test_terminal_reply_survives_exhausted_progress_budget(plugin, call, status):
+    request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    for index in range(16):
+        await plugin.bridge.reply(
+            call.session.sid, request_id, f"progress {index}", "progress"
+        )
+    with pytest.raises(ValueError, match="budget"):
+        await plugin.bridge.reply(
+            call.session.sid, request_id, "extra progress", "progress"
+        )
+    await plugin.bridge.reply(call.session.sid, request_id, "final result", status)
+    await plugin.bridge.reply(call.session.sid, request_id, "final result", status)
+    assert plugin.bridge.tasks[request_id].status == status
+    assert not plugin.bridge.pending_requests(call.session.sid)
+    assert request_id not in plugin.bridge.timeouts
+    assert len(call.results) == 17
+    records = await call.ctx.message_history.list_messages(call.session.sid)
+    assert len(records.messages) == 17
+    assert "final result" in records.messages[0].chain[0].text
+
+
+@pytest.mark.parametrize("finalizer", ["timeout", "shutdown"])
+async def test_cleanup_can_finalize_after_exhausted_progress_budget(
+    plugin, call, monkeypatch, finalizer
+):
+    from phone_call_under_test import bridge as bridge_module
+
+    request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    for index in range(16):
+        await plugin.bridge.reply(
+            call.session.sid, request_id, f"progress {index}", "progress"
+        )
+    if finalizer == "timeout":
+        timer = plugin.bridge.timeouts.pop(request_id)
+        timer.cancel()
+        await asyncio.gather(timer, return_exceptions=True)
+        monkeypatch.setattr(bridge_module, "TASK_TIMEOUT", 0)
+        await plugin.bridge._timeout(plugin.bridge.tasks[request_id])
+    else:
+        await plugin.bridge.shutdown()
+    assert plugin.bridge.tasks[request_id].status == "failed"
+    assert not plugin.bridge.pending_requests(call.session.sid)
+    assert not plugin.bridge.timeouts
+    assert len(call.results) == 17
+    records = await call.ctx.message_history.list_messages(call.session.sid)
+    assert "unconfirmed" in records.messages[0].chain[0].text
+
+
+async def test_real_voice_tool_loop_delegates_without_waiting_for_main_agent(
+    plugin, call, monkeypatch
+):
+    monkeypatch.setattr(
+        call_module, "speech_to_text", AsyncMock(return_value="check my schedule")
+    )
+    monkeypatch.setattr(
+        call_module,
+        "text_to_speech",
+        AsyncMock(return_value=Record("data:audio/mpeg;base64,Zml4dHVyZQ==")),
+    )
+    plugin.test_model.chat.side_effect = [
+        LLMResponse(
+            "",
+            tool_calls=[
+                {
+                    "id": "tool-1",
+                    "function": {
+                        "name": "request_main_agent",
+                        "arguments": json.dumps({"task": "check the schedule"}),
+                    },
+                }
+            ],
+        ),
+        LLMResponse("I'll check that for you."),
+    ]
+    socket = Socket()
+    call.ws = socket
+    call.ready = True
+    await call._turn("audio", (b"fixture", "audio/mp4"))
+    assert plugin.ctx.publish_notice.await_count == 1
+    assert plugin.test_model.chat.await_count == 2
+    assert len(plugin.bridge.tasks) == 1
+    assert next(iter(plugin.bridge.tasks.values())).status == "pending"
+    audio = next(frame for frame in socket.frames if frame["type"] == "audio")
+    assert audio["id"] in call.playbacks
+    records = await call.ctx.message_history.list_messages(call.session.sid)
+    assert len(records.messages) == 2
+    await call.finish_playback(audio["id"], "ended")
+    assert (await call.ctx.message_history.get_message(audio["id"])).status == "sent"
+    assert "audio/mp4" in call_module.speech_to_text.await_args.kwargs["record"].record
+
+
+async def test_dialing_waits_for_summary_and_hangup_cancels_preparation(
+    plugin, monkeypatch
+):
+    summarizing = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def summary(*_):
+        summarizing.set()
+        await blocked.wait()
+
+    monkeypatch.setattr(call_module, "summarize", summary)
+    socket = Socket()
+    socket.control("start", session_id=plugin.test_session.sid)
+    transport = asyncio.create_task(plugin.ws_call(socket))
+    await summarizing.wait()
+    assert any(frame["type"] == "bound" for frame in socket.frames)
+    assert not any(frame["type"] == "ready" for frame in socket.frames)
+    socket.control("hangup")
+    await asyncio.wait_for(transport, 3)
+    call = next(iter(plugin.calls.values()))
+    assert not call.active and call.worker.done()
+
+
+async def test_results_wait_for_speech_or_playback_to_finish(call, monkeypatch):
+    monkeypatch.setattr(
+        call_module, "summarize", AsyncMock(return_value="recent facts")
+    )
+    call._turn = AsyncMock()
+    await call.attach(Socket())
+    await until(lambda: call.ready)
+    call.results.append("a task result")
+    call.wake.set()
+    await asyncio.sleep(0)
+    assert call._turn.await_count == 0
+    call.available = True
+    call.wake.set()
+    await until(lambda: call._turn.await_count == 1)
+    assert call._turn.await_args.args == ("result", "a task result")
+
+
+async def test_reconnect_keeps_call_identity_summary_and_context(call, monkeypatch):
+    summary = AsyncMock(return_value="recent facts")
+    monkeypatch.setattr(call_module, "summarize", summary)
+    await call.attach(Socket())
+    await until(lambda: call.ready)
+    call.turns.append([NS(content="previous call turn")])
+    call.detach()
+    socket = Socket()
+    await call.attach(socket)
+    assert socket.frames[0]["call_id"] == call.id
+    assert socket.frames[1]["type"] == "ready"
+    assert call.turns[0][0].content == "previous call turn"
+    summary.assert_awaited_once()
+
+
+@pytest.mark.parametrize("phase", ["llm", "tts"])
+async def test_reconnect_delivers_task_reply_generated_while_disconnected(
+    plugin, call, monkeypatch, phase
+):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def model_reply(*_):
+        if phase == "llm":
+            entered.set()
+            await release.wait()
+        return LLMResponse("Your task is complete.")
+
+    async def speech_reply(**_):
+        if phase == "tts":
+            entered.set()
+            await release.wait()
+        return Record("data:audio/mpeg;base64,Zml4dHVyZQ==")
+
+    monkeypatch.setattr(call_module, "summarize", AsyncMock(return_value="facts"))
+    tts = AsyncMock(side_effect=speech_reply)
+    monkeypatch.setattr(call_module, "text_to_speech", tts)
+    plugin.test_model.chat.side_effect = model_reply
+    first = Socket()
+    await call.attach(first)
+    await until(lambda: call.ready)
+    call.results.append("Delegated task completed")
+    call.available = True
+    call.wake.set()
+    await asyncio.wait_for(entered.wait(), 3)
+    call.detach()
+    release.set()
+    await until(lambda: not call.busy)
+    assert call.outbox and not call.results
+    assert not any(frame["type"] == "audio" for frame in first.frames)
+    resumed = Socket()
+    await call.attach(resumed)
+    assert [frame["type"] for frame in resumed.frames[:2]] == ["bound", "ready"]
+    transcripts = [
+        frame
+        for frame in first.frames + resumed.frames
+        if frame["type"] == "transcript"
+    ]
+    assert [frame["text"] for frame in transcripts] == ["Your task is complete."]
+    audio = next(frame for frame in resumed.frames if frame["type"] == "audio")
+    assert audio["data"] == "Zml4dHVyZQ=="
+    assert resumed.frames[-1] == {"type": "status", "state": "idle"}
+    assert not call.outbox
+    plugin.test_model.chat.assert_awaited_once()
+    tts.assert_awaited_once()
+    await call.finish_playback(audio["id"], "ended")
+    assert (await call.ctx.message_history.get_message(audio["id"])).status == "sent"
+    call.detach()
+    again = Socket()
+    await call.attach(again)
+    assert [frame["type"] for frame in again.frames] == ["bound", "ready"]
+
+
+async def test_failed_socket_send_is_retried_in_order_on_reattachment(
+    call, monkeypatch
+):
+    monkeypatch.setattr(call_module, "summarize", AsyncMock(return_value="facts"))
+    socket = Socket()
+    await call.attach(socket)
+    await until(lambda: call.ready)
+    socket.send_json = AsyncMock(side_effect=OSError("disconnected during send"))
+    transcript = {"type": "transcript", "role": "assistant", "text": "result"}
+    audio = {
+        "type": "audio",
+        "id": "clip",
+        "data": "Zml4dHVyZQ==",
+        "mime": "audio/mpeg",
+    }
+    await call.send(transcript)
+    await call.send(audio)
+    assert call.ws is None
+    assert list(call.outbox) == [transcript, audio]
+    resumed = Socket()
+    await call.attach(resumed)
+    assert resumed.frames[2:] == [transcript, audio]
+    assert not call.outbox
+    call.detach()
+    await call.send(transcript)
+    await call.close()
+    assert not call.outbox
+
+
+async def test_clear_resets_only_the_call_and_keeps_selected_session_records(call):
+    await call.history.write("user", "keep this")
+    call.ready = True
+    call.turns.append([NS(content="call memory")])
+    await call.clear()
+    assert not call.turns
+    assert (await call.ctx.message_history.list_messages(call.session.sid)).messages
+    assert (await call.ctx.session_mgr.get_session(call.session.sid)).content
+
+
+async def test_utterance_retries_are_deduplicated_and_format_is_required(call):
+    call.ready = True
+    call.submit_audio(b"one", "audio/webm;codecs=opus", "u1")
+    call.submit_audio(b"one", "audio/webm;codecs=opus", "u1")
+    assert len(call.audio) == 1
+    call.audio.clear()
+    with pytest.raises(ValueError, match="format"):
+        call.submit_audio(b"two", "text/plain", "u2")
+
+
+async def test_another_webui_user_cannot_resume_a_call(plugin, call):
+    socket = Socket(owner="other-user")
+    socket.control("start", call_id=call.id)
+    await plugin.ws_call(socket)
+    assert socket.frames[-1]["fatal"]
+    assert call.ws is None
+
+
+async def test_muted_or_interrupted_audio_is_not_marked_as_heard(call):
+    record_id = await call.history.write("assistant", "reply", source="reply")
+    call.playbacks.add(record_id)
+    await call.finish_playback(record_id, "muted")
+    record = await call.ctx.message_history.get_message(record_id)
+    assert record.status == "unknown"
+    assert record.error_type == "Playback:muted"
+
+
+async def test_question_result_waits_for_a_new_caller_instruction(plugin, call):
+    request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    await plugin.bridge.reply(
+        call.session.sid, request_id, "Which date?", "needs_input"
+    )
+    await plugin.finish_call_tasks(task_event(call, request_id), None)
+    assert plugin.bridge.tasks[request_id].status == "needs_input"
+    assert request_id not in plugin.bridge.timeouts
+    assert len(call.results) == 1
+    followup = json.loads(
+        await plugin.bridge.request(
+            call, f"For task {request_id}, the caller said tomorrow"
+        )
+    )
+    assert followup["request_id"] != request_id
+
+
+async def test_late_task_result_does_not_restore_a_deleted_session(plugin, call):
+    request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    await call.ctx.session_mgr.delete_session(call.session.sid)
+    result = await plugin.bridge.reply(
+        call.session.sid, request_id, "late result", "completed"
+    )
+    assert "could not be saved" in result
+    assert plugin.bridge.tasks[request_id].status == "failed"
+    assert not call.active
+    assert not call.results
+    assert await call.ctx.session_mgr.get_session(call.session.sid) is None
+    assert not (await call.ctx.message_history.list_messages(call.session.sid)).messages
+
+
+async def test_missing_task_result_expires_without_claiming_action_failure(
+    plugin, call, monkeypatch
+):
+    from phone_call_under_test import bridge as bridge_module
+
+    monkeypatch.setattr(bridge_module, "TASK_TIMEOUT", 0.01)
+    request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    await until(lambda: plugin.bridge.tasks[request_id].status == "failed")
+    assert "Work may still be running" in call.results[0]
+    assert request_id not in plugin.bridge.timeouts
+
+
+async def test_real_main_workflow_executes_reply_tool_and_preserves_session_memory(
+    plugin, call, monkeypatch
+):
+    from core.chat.message_utils import KiraMessageBatchEvent
+    from core.plugin.handlers import (
+        EventHandler,
+        EventType,
+        Priority,
+        event_handler_reg,
+    )
+    from core.workflow.src.im.workflow import DefaultIMWorkflow
+    from tests.im_workflow_helpers import make_workflow_context
+
+    request_id = json.loads(await plugin.bridge.request(call, "check the schedule"))[
+        "request_id"
+    ]
+    handoff = plugin.ctx.publish_notice.await_args
+    event = KiraMessageBatchEvent(
+        supported_elements=["text"],
+        timestamp=1,
+        adapter=NS(name="test", platform="fixture"),
+        session=call.session,
+        messages=[
+            KiraIMMessage(
+                message_id="system_message",
+                self_id="bot",
+                timestamp=1,
+                chain=handoff.args[1],
+                sender=User("system"),
+                is_notice=True,
+                extra=handoff.kwargs["extra"],
+            )
+        ],
+    )
+    hooks = {
+        EventType.ON_LLM_REQUEST: plugin.inject_call_reply,
+        EventType.AFTER_XML_PARSE: plugin.route_call_output,
+        EventType.ON_FINAL_RESULT: plugin.finish_call_tasks,
+    }
+    monkeypatch.setattr(
+        event_handler_reg,
+        "get_handlers",
+        lambda event_type: (
+            [EventHandler(event_type, Priority.MEDIUM, hooks[event_type])]
+            if event_type in hooks
+            else []
+        ),
+    )
+    plugin.test_model.chat.side_effect = [
+        LLMResponse(
+            "",
+            tool_calls=[
+                {
+                    "id": "reply-tool",
+                    "function": {
+                        "name": "reply_to_call",
+                        "arguments": json.dumps(
+                            {
+                                "request_id": request_id,
+                                "message": "Your meeting is at 10.",
+                                "status": "completed",
+                            }
+                        ),
+                    },
+                }
+            ],
+        ),
+        LLMResponse("<msg><text>incidental platform reply</text></msg>"),
+    ]
+    config = NS(
+        get_config=lambda key, default=None: {
+            "bot_config.agent.max_tool_loop": 2,
+            "bot_config.bot.min_message_delay": 0,
+            "bot_config.bot.max_message_delay": 0,
+        }.get(key, default)
+    )
+    services = make_workflow_context(
+        config=config,
+        session_manager=plugin.ctx.session_mgr,
+        message_history=plugin.ctx.message_history,
+        provider_mgr=NS(get_default_llm=lambda session=None: plugin.test_model),
+        prompt_manager=NS(get_agent_prompt=AsyncMock(return_value=[])),
+        tool_manager=NS(build_tool_set=ToolSet),
+        skills_manager=NS(skills_info=[]),
+        mcp_manager=NS(get_tool_server_map=dict),
+        db=NS(add_telemetry_llm_usage=AsyncMock()),
+    )
+    services.message_delivery.parse_xml = AsyncMock(
+        return_value=[MessageChain([Text("incidental")])]
+    )
+    services.message_router.send_message_chain = AsyncMock()
+    workflow = DefaultIMWorkflow(services)
+    await workflow.handle_batch_event(event)
+    assert plugin.bridge.tasks[request_id].status == "completed"
+    assert "Your meeting is at 10." in call.results[0]
+    assert plugin.test_model.chat.await_count == 2
+    services.message_router.send_message_chain.assert_not_awaited()
+    session = await plugin.ctx.session_mgr.get_session(call.session.sid)
+    content = str(session.content)
+    assert "通话任务交接" in content and "通话任务回传" in content
+    assert "reply_to_call" in content

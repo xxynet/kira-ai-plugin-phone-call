@@ -1,175 +1,101 @@
 <div align="center">
 
-# 📞 AI 通话插件
+# AI 通话插件
 
-通过浏览器麦克风与 AI 进行实时语音对话。
+关联 KiraAI 已有会话的免手持语音通话。
 
 [English](README.md) | 简体中文
 
 </div>
 
-## 📖 简介
+## 使用条件
 
-本插件让你能在浏览器中与 AI 进行免按键语音通话。点击拨号并接通后即可直接说话，浏览器会自动检测语音开始和结束，并完成 **语音识别 → AI 推理 → 语音合成** 全链路处理。AI 回复结束后会自动恢复聆听。
+- KiraAI **3.4.0 及以上**，已配置默认 LLM、STT 和 TTS 模型。
+- 浏览器支持麦克风访问，使用 HTTPS 或 localhost。
+- KiraAI 中已有 IM 会话；不能选择子代理会话或仅有历史存档、没有会话记录的条目。
 
-可与 KiraAI 中配置的任何 LLM、STT、TTS 提供商配合使用。
+## 使用方式
 
-> [!NOTE]
-> 当前采用自动轮流对话模式：用户说话时录音，AI 思考和播放回复时暂停收音，避免扬声器回声被再次识别。全双工打断将在后续版本中实现。
+1. 在 KiraAI WebUI 启用「AI 通话」，打开侧边栏通话页面。
+2. 选择要继续交流的会话，通话期间固定关联该会话。
+3. 点击拨号、允许使用麦克风，等待接通。
+4. 自然说话，约 0.8 秒静音后自动提交本句话。
+5. 按需使用麦克风静音、回复声音开关、字幕或结束通话。扬声器按钮控制回复声音，不切换输出设备。
 
-## ✨ 功能特性
+界面显示「**正在拨号中…**」期间，KiraAI 通过 `MessageHistoryService` 读取最近最多 100 条保留消息，生成有长度限制的背景摘要。准备完成后才开始聆听和计时。摘要只提供给通话 LLM，不重复写回会话。准备失败时结束拨号并显示错误。
 
-- 📞 **免按键通话** — 点击拨号后自动检测说话和静音，无需按住按钮
-- 🔇 **回声保护** — AI 回复期间暂停语音检测，播放结束后自动恢复
-- 🔄 **全链路流水线** — 语音识别 → AI 推理 → 语音合成一气呵成
-- 💬 **对话历史** — 多轮对话上下文自动保持
-- 🧑 **人设联系人** — 显示当前人设的名称与参考图；没有参考图时显示名称首字
-- 🎚️ **通话控制** — 通话计时、麦克风静音、回复声音开关和可收起的字幕面板
-- 🌙 **深色模式** — 跟随 KiraAI WebUI 主题
-- 🎛️ **自定义提示词** — 可在插件设置中配置系统提示词
-- 🔗 **自动重连** — WebSocket 断线后指数退避自动重连
+通话页面使用当前人设的名称、参考图和角色设定，跟随 WebUI 的语言与主题。图片缺失时显示名称首字。人设和会话 HTTP 请求优先使用当前 Cookie；返回 401 时才使用桥接 SDK 的 Bearer token 重试。
 
-## 🚀 快速开始
+## 消息和上下文回写
 
-### 启用插件
+用户语音转写与 AI 生成的回复会逐条保存到关联会话：
 
-1. 打开 KiraAI WebUI → **插件**
-2. 找到 **AI 通话** 并启用
-3. 确保已在 KiraAI 中配置好 **STT（语音识别）** 和 **TTS（语音合成）** 提供商
+- `MessageHistoryService` 保存明确的语音通话来源标记、通话 ID、时间和 `phone_call` 来源平台。
+- `SessionManager.update_memory()` 追加带标记的 user/assistant 消息，不覆盖同时进行的文字聊天上下文。
+- 使用稳定的 `llm_message_id` 关联消息存档和仍保留的上下文。
+- 通话者按已登录的 WebUI 用户标识，不冒充原平台用户或群成员。
+- AI 回复正文标记为「已生成，不代表已听到」。收到浏览器播放回执前保持 pending；静音或停止播放记为 unknown，播放失败记为 failed。播放完成也不等于能证明真人听到了内容。
 
-### 使用
+上下文仍遵守原会话的保留和淘汰规则。不会把每句通话自动发送到原 IM 平台。「清除对话」只重置本次通话的本地轮次，不删除原会话的消息、上下文或已委托任务。会话被删除后，通话写入不会重新创建它。
 
-1. 打开 KiraAI WebUI → 侧边栏中的 **通话** 图标
-2. 点击中间的绿色 **拨号** 按钮
-3. 浏览器弹出麦克风权限请求时点击 **允许**
-4. 接通后直接说话；停顿约 0.8 秒后，AI 会自动开始处理并用语音回复
-5. AI 回复结束后可直接继续说话；点击红色按钮挂断
-6. 使用 **静音**、**扬声器** 和 **字幕** 控制麦克风收音、回复声音和字幕显示。扬声器按钮仅开关回复声音，不切换音频输出设备。
+## 通话中办事
 
-页面打开及每次拨号前会读取当前人设的名称和参考图。参考图独立下载，图片缓慢或不可用不会阻止拨号；没有参考图时显示人设名称首字。界面语言和深浅主题跟随 WebUI。
+通话 LLM 获得一个绑定所选会话的工具：
 
-> [!TIP]
-> 建议在相对安静的环境中使用。持续背景噪声可能影响自动语音边界检测。
-
-## ⚙️ 配置项
-
-| 字段 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `system_prompt` | textarea | *（默认提示词）* | 自定义通话系统提示词，留空使用默认提示 |
-
-**默认系统提示词：**
-
-```
-You are in a real-time voice conversation with the user.
-Keep your responses concise and natural, as if speaking aloud.
-Avoid long paragraphs, bullet points, or markdown formatting.
-Be warm, conversational, and to the point.
+```text
+request_main_agent(task) -> {request_id, status: "accepted"}
 ```
 
-每次连接时，系统会自动追加当前时间和你在 KiraAI 中配置的角色人格（persona）设定。
+工具将带明确来源标记的内部通知交给所选会话的主代理，立即返回任务 ID，通话可以继续。主代理沿用 KiraAI 正常工作流，使用该会话的上下文、工具和权限；目标适配器必须可用，并允许在该会话接收消息。
 
-## 🧠 工作流程
+处理该通知的主代理轮次获得回传工具；同一会话的后续主代理轮次在任务仍待处理时也会获得该工具：
 
-```
-用户点击拨号并接通
-       │
-       ▼
-[浏览器 VAD] 持续检测用户语音
-       │
-       ▼  （检测到约 0.8 秒静音）
-[MediaRecorder] → WebM/Opus 语音片段 → 发送 "audio_end"
-       │
-       ▼
-[STT] 语音 → 文字
-       │
-       ▼
-[LLM] 构建对话上下文 → AI 推理回复
-       │
-       ▼
-[TTS] 文字 → 语音音频
-       │
-       ▼
-[浏览器] 播放音频 → 自动恢复聆听
+```text
+reply_to_call(request_id, message, status)
+status: progress | needs_input | completed | failed
 ```
 
-### WebSocket 协议
+回传先归档并追加到原会话上下文，再排队交给通话 LLM 自然播报。正文明确标记为内部任务结果，不当作用户说的话。用户正在说话或 AI 回复正在播放时，结果等待空闲。`needs_input` 用于向通话者提问；收到回答后，通话 LLM 提交包含原任务 ID 与回答的新后续任务。`progress` 保持后台任务待处理，后续主代理轮次可以继续回传结果。任务轮次结束却没有任何结果、提问或进度时，会明确报告完成情况未确认。
 
-```
-连接 → ws://<host>/ws/plugin/kira-ai-plugin-phone-call/call
+任务 ID 受所选会话和工具允许的任务快照限制。重复的待办请求与相同回传会去重。仅包含通话任务的主代理轮次中，普通 XML 聊天消息不发送到原平台；显式工具和根标签动作仍按原流程执行。混有正常平台消息的轮次保留正常平台回复。
 
-客户端 → 服务器：
-  ─ 二进制帧：自动分段后的完整 WebM/Opus 语音片段
-  ─ 文本帧：  {"type": "audio_end"}  — 触发流水线
-  ─ 文本帧：  {"type": "clear"}        — 重置对话
+挂断会取消通话的 STT/LLM/TTS 工作任务，已委托的主代理任务继续执行。迟到结果保存到原会话，不进入下一次通话。十分钟内没有最终回传时报告结果超时、完成情况未确认，不代表动作一定失败或停止，也不会自动重复执行。
 
-服务器 → 客户端（JSON）：
-  ─ {"type": "status", "state": "thinking|speaking|idle"}
-  ─ {"type": "transcript", "role": "user", "text": "..."}
-  ─ {"type": "transcript", "role": "assistant", "text": "..."}
-  ─ {"type": "audio", "data": "<base64>", "mime": "audio/mpeg"}
-  ─ {"type": "error", "message": "..."}
-```
+## 连接和执行限制
 
-## 🖥️ 前端模块
+当前采用**自动轮流说话**：思考与播放期间暂停收音，不支持全双工打断。LLM 文本和 TTS 音频按整段生成，不是流式输出。
 
-| 模块 | 文件 | 职责 |
-|------|------|------|
-| **app.js** | 入口 | 状态管理、DOM 渲染、事件绑定 |
-| **ws.js** | WebSocket | 连接管理、自动重连、消息收发 |
-| **recorder.js** | 录音 | 麦克风录制、浏览器端 VAD、自动语音分段 |
-| **persona.js** | 联系人 | 当前人设名称和需认证的参考图加载 |
-| **i18n.js** | 语言 | 中文和英文界面文案 |
-| **player.js** | 播放 | TTS 音频队列顺序播放、中断支持 |
+意外断线后有 **30 秒**重新连接到同一通话 ID、登录用户、上下文和待播报结果，不重新生成摘要。主动挂断则结束通话。通话 ID 和任务路由保存在内存中：重启 KiraAI 或重载插件后不能恢复连接；已归档的消息和上下文仍然保留。新拨号时清理结束超过 24 小时的通话路由条目。
 
-## 🔌 后端依赖
+默认限制：历史输入 24,000 字符；摘要调用 40 秒、拨号准备总计 55 秒；每轮通话 100 秒；最多 4 个模型步骤、每步 2 次工具调用；每句音频 8 MiB；本地最多保留 12 轮，已有正文超过 48,000 字符时按完整旧轮次淘汰；每次通话最多 8 个待办、32 个任务。模型输出上限仍由配置的模型控制。
 
-插件对接 KiraAI 核心服务：
+## 配置
 
-- `self.ctx.persona_mgr.get_persona()` — 获取角色人格设定
-- `self.ctx.llm_api.speech_to_text()` — STT 语音识别
-- `self.ctx.get_default_llm_client()` — 获取默认 LLM 客户端
-- `self.ctx.llm_api.text_to_speech()` — TTS 语音合成
+| 字段 | 说明 |
+|------|------|
+| `system_prompt` | 附加通话指令；留空使用默认自然交流指令，自动加入人设与近期消息背景。 |
 
-## 📁 文件结构
+## 开发和验证
 
-```
-data/plugins/kira-ai-plugin-phone-call/
-├── __init__.py
-├── main.py              # FastAPI WebSocket + 流水线逻辑
-├── manifest.json
-├── schema.json          # 插件配置 schema
-├── assets/              # 侧边栏电话图标
-├── tests/test_web.mjs   # 前端行为检查
-├── README.md            # 英文文档
-├── README.zh.md         # 本文档（中文）
-└── web/
-    ├── index.html       # Web UI 入口
-    ├── style.css        # 样式
-    ├── icons.svg        # Lucide 图标定义
-    └── js/
-        ├── app.js       # 主入口
-        ├── ws.js        # WebSocket 管理器
-        ├── recorder.js  # 麦克风录音器
-        ├── persona.js   # 联系人信息和参考图
-        ├── i18n.js      # 中英文界面文案
-        └── player.js    # 音频播放队列
-```
+后端按能力拆分为 `main.py`（连接与钩子）、`call.py`（通话任务）、`history.py`（摘要、存档与上下文）、`bridge.py`（任务交接与工具）。浏览器 JavaScript 按模块放在 `web/js/`。
 
-## 验证
-
-使用 Node.js 18 或更新版本运行前端行为检查：
+在已安装测试依赖的 KiraAI 仓库根目录运行：
 
 ```bash
-node --test tests/test_web.mjs
+python -m pytest data/plugins/kira-ai-plugin-phone-call/tests/test_calls.py -q
 ```
 
-测试模拟媒体设备和 HTTP 响应，覆盖界面翻译 key、人设认证与头像加载、回复声音开关及麦克风资源释放，不访问真实麦克风或 AI 服务。
+在插件目录运行：
 
-## 🔗 相关链接
+```bash
+node --test tests/test_web.mjs tests/test_app.mjs
+ruff check main.py call.py history.py bridge.py tests/conftest.py tests/test_calls.py
+ruff format --check main.py call.py history.py bridge.py tests/conftest.py tests/test_calls.py
+```
 
-- [KiraAI 文档](https://docs.kira-ai.top/zh/)
-- [KiraAI GitHub](https://github.com/xxynet/KiraAI)
+测试使用隔离 SQLite 数据库、真实 KiraAI 代理执行器与工作流，以及模拟模型和媒体服务，覆盖消息与上下文关联、拨号就绪、麦克风与播放控制、同一通话重连、工具作用域、结果排队、迟到回传、取消与去重。测试不验证真实供应商质量、硬件或实际通话延迟。
 
-人设请求优先使用当前会话 Cookie。为兼容仅保存 Bearer Token 的会话，Cookie 请求返回 401 时才使用 Token 重试，避免其他端口的旧 Token 覆盖有效 Cookie。
+## 相关链接
 
-页面使用本地 Lucide SVG 图标。
+- [KiraAI 文档](https://docs.kira-ai.top)
+- [KiraAI 仓库](https://github.com/KiraAI-Dev/KiraAI)

@@ -1,238 +1,191 @@
-import base64
+"""Authenticated call transport and request-scoped main-agent integration."""
+
+import asyncio
+import contextlib
 import json
-from datetime import datetime
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from core.utils.common_utils import speech_to_text, text_to_speech
-from core.plugin import BasePlugin, PluginPage, PageMenu, logger, register
-from core.provider import LLMRequest
-from core.agent.message import OpenAIMessage
-from core.chat.message_elements import Record
+from core.chat.message_utils import MessageChain
+from core.plugin import BasePlugin, PageMenu, PluginPage, Priority, logger, on, register
+from core.prompt_manager import Prompt
 
-
-DEFAULT_VOICE_CALL_PROMPT = (
-    "You are in a real-time voice conversation with the user. "
-    "Keep your responses concise and natural, as if speaking aloud. "
-    "Avoid long paragraphs, bullet points, or markdown formatting. "
-    "Be warm, conversational, and to the point."
-)
+from .bridge import CallBridge, ReplyToCallTool
+from .call import CallSession
 
 
 class PhoneCallPlugin(BasePlugin):
     def __init__(self, ctx, cfg: dict):
         super().__init__(ctx, cfg)
+        self.calls: dict[str, CallSession] = {}
+        self.bridge = CallBridge(ctx, self.calls)
 
     async def initialize(self):
         logger.info("[phone-call] plugin initialized")
 
     async def terminate(self):
+        await asyncio.gather(*(call.close() for call in list(self.calls.values())))
+        await self.bridge.shutdown()
+        self.calls.clear()
         logger.info("[phone-call] plugin terminated")
 
-    # ── WebSocket endpoint ──────────────────────────────────────────────
+    @on.im_message(priority=Priority.HIGH)
+    async def trigger_call_task(self, event):
+        if self.bridge.event_requests(event):
+            event.trigger(force=True)
+
+    @on.llm_request(priority=Priority.LOW)
+    async def inject_call_reply(self, event, request, *_):
+        requests = list(
+            dict.fromkeys(
+                [
+                    *self.bridge.event_requests(event),
+                    *self.bridge.pending_requests(event.sid),
+                ]
+            )
+        )
+        if not requests:
+            return
+        request.tool_set.add(ReplyToCallTool(self.bridge, event.sid, requests))
+        request.system_prompt.append(
+            Prompt(
+                "These tasks came from a voice call, not a new text message. "
+                "Complete them using this session's normal tools and permissions. "
+                "Use reply_to_call(request_id, message, status) for progress, questions "
+                "and the final result; accepted delegation is not task completion. "
+                "For call-only turns, normal chat output is not delivered to the "
+                "platform. Explicitly requested platform actions remain available. "
+                "A progress reply may keep background work pending across turns. "
+                "Do not restart a task merely because it is listed here; return actual "
+                "updates or results when available. Tasks scoped to this session:\n"
+                + json.dumps(
+                    [
+                        {
+                            "request_id": identity,
+                            "status": self.bridge.tasks[identity].status,
+                            "task_preview": self.bridge.tasks[identity].description[
+                                :1200
+                            ],
+                            "preview_truncated": len(
+                                self.bridge.tasks[identity].description
+                            )
+                            > 1200,
+                        }
+                        for identity in requests
+                    ],
+                    ensure_ascii=False,
+                ),
+                name="phone_call_tasks",
+                source="kira-ai-plugin-phone-call",
+                persist=False,
+            )
+        )
+
+    @on.after_xml_parse(priority=Priority.LOW)
+    async def route_call_output(self, event, actions):
+        # Keep explicit actions without posting incidental call replies to IM.
+        if self.bridge.is_call_only(event):
+            actions[:] = [
+                action for action in actions if not isinstance(action, MessageChain)
+            ]
+
+    @on.final_result(priority=Priority.LOW)
+    async def finish_call_tasks(self, event, _result):
+        for request_id in self.bridge.event_requests(event):
+            task = self.bridge.tasks[request_id]
+            if task.status == "pending":
+                await self.bridge.reply(
+                    event.sid,
+                    request_id,
+                    "The main-agent turn ended without a final reply_to_call result. "
+                    "Task completion is unconfirmed.",
+                    "failed",
+                )
 
     @register.ws("/call", auth=True)
     async def ws_call(self, ws: WebSocket):
-        """Real-time voice call WebSocket endpoint."""
         await ws.accept()
-        logger.info("[phone-call] client connected")
-
-        # Per-connection conversation state
-        conversation: list[OpenAIMessage] = []
-        audio_buffer = bytearray()
-
-        # Build system prompt
-        custom_prompt = self.plugin_cfg.get("system_prompt")
-        system_text = custom_prompt if custom_prompt else DEFAULT_VOICE_CALL_PROMPT
-
-        # Append current time (following core/prompt_manager.py pattern)
-        formatted_time = datetime.now().strftime("%b %d %Y %H:%M %a")
-        system_text += f"\n\nCurrent date and time: {formatted_time}"
-
-        # Try to load the configured persona
-        try:
-            persona = await self.ctx.persona_mgr.get_persona()
-            if persona and persona.content:
-                system_text = f"{system_text}\n\nThe following is your character setting:\n{persona.content}"
-        except Exception as e:
-            logger.warning(f"[phone-call] failed to load persona: {e}")
-
+        call = None
+        audio = bytearray()
         try:
             while True:
                 message = await ws.receive()
                 if message["type"] == "websocket.disconnect":
-                    raise WebSocketDisconnect(
-                        code=message["code"],
-                        reason=message.get("reason", ""),
-                    )
-
-                # ── Binary frame: audio chunk from browser ──
-                if "bytes" in message and message["bytes"]:
-                    audio_buffer.extend(message["bytes"])
-
-                # ── Text frame: JSON control message ──
-                elif "text" in message and message["text"]:
-                    try:
-                        data = json.loads(message["text"])
-                    except json.JSONDecodeError:
+                    raise WebSocketDisconnect(message.get("code", 1000))
+                if message.get("bytes"):
+                    if call is None or not call.ready:
                         continue
-
-                    msg_type = data.get("type")
-
-                    # ── audio_end: user finished speaking, run pipeline ──
-                    if msg_type == "audio_end":
-                        if not audio_buffer:
-                            await self._send_json(ws, {
-                                "type": "error",
-                                "message": "No audio data received"
-                            })
-                            continue
-
-                        await self._run_pipeline(ws, audio_buffer, conversation, system_text)
-                        audio_buffer = bytearray()
-
-                    # ── clear: reset conversation ──
-                    elif msg_type == "clear":
-                        conversation.clear()
-                        audio_buffer = bytearray()
-                        await self._send_json(ws, {"type": "cleared"})
-                        logger.info("[phone-call] conversation cleared")
-
+                    audio.extend(message["bytes"])
+                    if len(audio) > 8 * 1024 * 1024:
+                        raise ValueError("Call audio exceeds the 8 MiB utterance limit")
+                    continue
+                try:
+                    data = json.loads(message.get("text") or "{}")
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(data, dict):
+                    raise ValueError("Call control must be a JSON object")
+                kind = data.get("type")
+                if kind == "start":
+                    if call is not None:
+                        raise ValueError("This connection is already bound to a call")
+                    self.bridge.prune()
+                    owner = ws.state.user
+                    if data.get("call_id"):
+                        call = self.calls.get(data["call_id"])
+                        if call is None or not call.active or call.owner != owner:
+                            raise ValueError("This call cannot be resumed; dial again")
+                    else:
+                        if sum(c.active for c in self.calls.values()) >= 8:
+                            raise ValueError("Too many active calls")
+                        session = await asyncio.wait_for(
+                            self.ctx.session_mgr.get_session(
+                                data.get("session_id", "")
+                            ),
+                            10,
+                        )
+                        if (
+                            session is None
+                            or session.kind != "im"
+                            or session.session_type not in {"dm", "gm"}
+                        ):
+                            raise ValueError(
+                                "Select an existing IM session before dialing"
+                            )
+                        call = CallSession(self, session, owner)
+                        self.calls[call.id] = call
+                    await call.attach(ws)
+                elif call is None or call.ws is not ws:
+                    raise ValueError("Start a call before sending audio or controls")
+                elif kind == "hangup":
+                    await call.close()
+                    break
+                elif kind == "audio_end":
+                    call.submit_audio(
+                        bytes(audio), data.get("mime"), data.get("utterance_id")
+                    )
+                    audio.clear()
+                elif kind == "availability":
+                    call.available = data.get("available") is True
+                    call.wake.set()
+                elif kind == "playback_done":
+                    await call.finish_playback(data.get("id"), data.get("status"))
+                elif kind == "clear":
+                    await call.clear()
         except WebSocketDisconnect:
             logger.info("[phone-call] client disconnected")
-        except Exception as e:
-            logger.error(f"[phone-call] websocket error: {e}")
-            try:
-                await ws.close()
-            except Exception:
-                pass
-
-    # ── Pipeline: STT → LLM → TTS ──────────────────────────────────────
-
-    async def _run_pipeline(
-        self,
-        ws: WebSocket,
-        audio_data: bytearray,
-        conversation: list[OpenAIMessage],
-        system_text: str,
-    ):
-        # 1) STT: speech → text
-        await self._send_json(ws, {"type": "status", "state": "thinking"})
-
-        try:
-            audio_b64 = base64.b64encode(bytes(audio_data)).decode("utf-8")
-            record = Record(record=f"data:audio/webm;base64,{audio_b64}")
-            stt_client = self.ctx.provider_mgr.get_default_stt()
-            if not stt_client:
-                raise ValueError("Default STT model not configured")
-            user_text = await speech_to_text(client=stt_client, record=record)
-        except Exception as e:
-            logger.error(f"[phone-call] STT error: {e}")
-            await self._send_json(ws, {
-                "type": "error",
-                "message": f"Speech recognition failed: {e}"
-            })
-            await self._send_json(ws, {"type": "status", "state": "idle"})
-            return
-
-        if not user_text or not user_text.strip():
-            await self._send_json(ws, {
-                "type": "transcript",
-                "role": "user",
-                "text": "(no speech detected)"
-            })
-            await self._send_json(ws, {"type": "status", "state": "idle"})
-            return
-
-        logger.info(f"[phone-call] recognized user speech ({len(user_text)} chars)")
-        await self._send_json(ws, {
-            "type": "transcript",
-            "role": "user",
-            "text": user_text
-        })
-
-        # 2) LLM: text → response
-        conversation.append(OpenAIMessage(role="user", content=user_text))
-
-        try:
-            llm_client = self.ctx.get_default_llm_client()
-            if not llm_client:
-                raise ValueError("Default LLM model not configured")
-
-            request = LLMRequest(
-                messages=[OpenAIMessage(role="system", content=system_text)] + conversation,
-                tool_choice="none",
-            )
-            response = await llm_client.chat(request)
-            assistant_text = response.text_response or ""
-        except Exception as e:
-            logger.error(f"[phone-call] LLM error: {e}")
-            await self._send_json(ws, {
-                "type": "error",
-                "message": f"AI response failed: {e}"
-            })
-            # Remove the user message we just added since we got no response
-            if conversation and conversation[-1].role == "user":
-                conversation.pop()
-            await self._send_json(ws, {"type": "status", "state": "idle"})
-            return
-
-        if not assistant_text.strip():
-            assistant_text = "..."
-
-        conversation.append(OpenAIMessage(role="assistant", content=assistant_text))
-        logger.info(f"[phone-call] generated AI response ({len(assistant_text)} chars)")
-
-        await self._send_json(ws, {
-            "type": "transcript",
-            "role": "assistant",
-            "text": assistant_text
-        })
-
-        # 3) TTS: text → speech
-        await self._send_json(ws, {"type": "status", "state": "speaking"})
-
-        try:
-            tts_model = self.ctx.provider_mgr.get_default_tts()
-            if not tts_model:
-                raise ValueError("Default TTS model not configured")
-
-            provider_name = tts_model.model.provider_name
-            model_id = tts_model.model.model_id
-            logger.info(f"Generating speech using {model_id} ({provider_name})")
-            
-            tts_record = await text_to_speech(client=tts_model, text=assistant_text)
-            if tts_record:
-                logger.info(f"Generated speech from text {assistant_text}")
-                audio_b64 = await tts_record.to_base64()
-                mime = tts_record.mime or "audio/mpeg"
-                await self._send_json(ws, {
-                    "type": "audio",
-                    "data": audio_b64,
-                    "mime": mime,
-                })
-            else:
-                logger.warning("[phone-call] TTS returned empty result")
-        except Exception as e:
-            logger.error(f"[phone-call] TTS error: {e}")
-            await self._send_json(ws, {
-                "type": "error",
-                "message": f"Speech synthesis failed: {e}"
-            })
-
-        # 4) Done — back to idle
-        await self._send_json(ws, {"type": "status", "state": "idle"})
-
-    # ── Helpers ──────────────────────────────────────────────────────────
-
-    @staticmethod
-    async def _send_json(ws: WebSocket, data: dict):
-        try:
-            await ws.send_text(json.dumps(data, ensure_ascii=False))
-        except Exception:
-            pass
-
-    # ── Web UI page ─────────────────────────────────────────────────────
+        except Exception as exc:
+            logger.exception("[phone-call] websocket error")
+            with contextlib.suppress(Exception):
+                await ws.send_json(
+                    {"type": "error", "message": str(exc), "fatal": True}
+                )
+                await ws.close(code=1008)
+            if call is not None and call.ws is ws:
+                await call.close()
+        finally:
+            if call is not None and call.ws is ws:
+                call.detach()
 
     @register.page(
         "/call",

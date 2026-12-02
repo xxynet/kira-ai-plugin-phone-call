@@ -27,6 +27,13 @@
         </div>
         <h2 id="contact-name">AI</h2>
         <p class="call-type" data-i18n="voiceCall">语音通话</p>
+        <div class="session-picker">
+          <label for="session-select" data-i18n="session">关联会话</label>
+          <div class="session-picker-row">
+            <select id="session-select" disabled><option value="">请选择会话</option></select>
+            <button id="btn-refresh-sessions" type="button" data-i18n="refreshSessions">刷新</button>
+          </div>
+        </div>
         <p id="call-duration" class="call-duration" aria-label="通话时长">00:00</p>
       </section>
 

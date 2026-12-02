@@ -1,175 +1,101 @@
 <div align="center">
 
-# 📞 AI Phone Call Plugin
+# AI Phone Call Plugin
 
-Real-time voice conversation with AI via browser microphone.
+Hands-free voice calls connected to an existing KiraAI conversation.
 
 English | [简体中文](README.zh.md)
 
 </div>
 
-## 📖 Overview
+## Requirements
 
-This plugin enables hands-free voice calls with AI in the browser. Click the call button and speak naturally after the call connects. Browser-side voice activity detection automatically finds utterance boundaries, runs the **STT → LLM → TTS** pipeline, and resumes listening after the AI finishes speaking.
+- KiraAI **3.4.0 or later**, with default LLM, STT and TTS models configured.
+- A browser with microphone access (HTTPS or localhost).
+- An existing IM session in KiraAI. Subagent sessions and archive-only entries cannot be selected.
 
-It works with any LLM, STT, and TTS provider configured in KiraAI.
+## Use
 
-> [!NOTE]
-> The current mode is automatic turn-taking: recording pauses while the AI is thinking or speaking so speaker output is not recognized as user speech. Full-duplex interruption may be added later.
+1. Enable **AI Phone Call** in KiraAI WebUI and open its sidebar page.
+2. Select the conversation to continue. The selection stays fixed during the call.
+3. Press **Call**, allow the microphone, and wait for the call to connect.
+4. Speak naturally. About 0.8 seconds of silence submits the utterance.
+5. Use Mute, Speaker, Captions or End call as needed. Speaker toggles reply sound; it does not select an output device.
 
-## ✨ Features
+While the screen shows **Dialing…**, KiraAI reads up to the latest 100 retained messages through `MessageHistoryService` and generates a bounded background summary. Listening and the call timer start only after preparation finishes. The summary is supplied to the call LLM and is not written back as another message. Preparation failure ends dialing and displays the error.
 
-- 📞 **Hands-free calls** — automatic speech and silence detection after dialing
-- 🔇 **Echo protection** — listening pauses during AI playback and resumes automatically
-- 🔄 **Full pipeline** — speech recognition → AI reasoning → voice synthesis in one flow
-- 💬 **Conversation history** — multi-turn context preserved throughout the call
-- 🧑 **Persona contact** — shows the active persona name and reference image; uses an initial when no image is available
-- 🎚️ **Call controls** — call timer, microphone mute, reply-audio toggle, and collapsible captions
-- 🌙 **Dark mode** — follows KiraAI WebUI theme
-- 🎛️ **Customizable prompt** — configure the system prompt in plugin settings
-- 🔗 **Auto-reconnect** — WebSocket reconnects on disconnect with exponential backoff
+The page uses the active persona's name, image and character setting, and follows the WebUI language and theme. Missing images fall back to a contact initial. Persona and session HTTP requests use the current cookie first, retrying with the bridge's Bearer token after a 401.
 
-## 🚀 Getting Started
+## Session history and context
 
-### Enable the Plugin
+Recognized caller speech and generated AI replies are saved progressively to the selected session:
 
-1. Open KiraAI WebUI → **Plugins**
-2. Find **AI Phone Call** and enable it
-3. Ensure **STT** and **TTS** providers are configured in KiraAI
+- `MessageHistoryService` stores visible voice-call labels, the call ID, timestamps and a `phone_call` source platform.
+- `SessionManager.update_memory()` appends marked user/assistant messages without replacing concurrent text-chat context.
+- Stable `llm_message_id` values link archive records to their retained context.
+- The caller is identified as the authenticated WebUI user, not impersonated as a platform or group member.
+- Generated AI replies say that hearing is unconfirmed. Outgoing status stays pending until the browser reports playback; muted/stopped audio is unknown, and playback failure is failed. Even completed playback does not prove that a human heard the reply.
 
-### Use
+The selected session's normal context retention rules still apply. Calls do not forward every utterance to the original IM platform. **Clear conversation** resets only the current call's local turns; it does not delete the selected session's history, context, or delegated tasks. A deleted session is not recreated by call memory writes.
 
-1. Open KiraAI WebUI → the **call** icon in the sidebar
-2. Click the green **call** button
-3. Click **Allow** when the browser asks for microphone permission
-4. Speak after the call connects; about 0.8 seconds of silence submits the utterance automatically
-5. Continue speaking after the AI reply, or click the red button to hang up
-6. Use **Mute**, **Speaker**, and **Captions** to control microphone capture, reply-audio playback, and the transcript. The speaker button toggles sound; it does not select an audio output device.
+## Doing work during a call
 
-The contact name and avatar are read from the active persona when the page opens and before each call. The reference image downloads separately, so a slow or unavailable avatar does not block dialing. Without a reference image, the avatar shows the first character of the persona name. The page follows the WebUI language and theme.
+The call LLM has one scoped tool:
 
-> [!TIP]
-> A relatively quiet environment works best. Continuous background noise can affect automatic utterance detection.
-
-## ⚙️ Configuration
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `system_prompt` | textarea | *(default prompt)* | Custom system prompt for the voice call. Leave empty to use the default |
-
-**Default system prompt:**
-
-```
-You are in a real-time voice conversation with the user.
-Keep your responses concise and natural, as if speaking aloud.
-Avoid long paragraphs, bullet points, or markdown formatting.
-Be warm, conversational, and to the point.
+```text
+request_main_agent(task) -> {request_id, status: "accepted"}
 ```
 
-On each connection, the current time and your KiraAI persona are automatically appended to the system prompt.
+This submits a marked internal notice to the selected session's main agent. It returns immediately so the call can continue. The main agent runs through the usual KiraAI workflow with that session's context, tools and permissions; the selected adapter must be available and permit receiving in the session.
 
-## 🧠 Pipeline
+The main-agent turn processing that notice receives a scoped return tool. Later main-agent turns in the same session also receive it while tasks remain pending:
 
-```
-User clicks call and the connection opens
-       │
-       ▼
-[Browser VAD] Continuously detects user speech
-       │
-       ▼  (About 0.8 seconds of silence)
-[MediaRecorder] → WebM/Opus utterance → sends "audio_end"
-       │
-       ▼
-[STT] Speech → Text
-       │
-       ▼
-[LLM] Build conversation context → AI response
-       │
-       ▼
-[TTS] Text → Speech audio
-       │
-       ▼
-[Browser] Play audio → automatically resume listening
+```text
+reply_to_call(request_id, message, status)
+status: progress | needs_input | completed | failed
 ```
 
-### WebSocket Protocol
+Results are archived and appended to the original session before they are queued for the call LLM to explain aloud. They are visibly marked as internal task results, not caller speech. Results wait while the caller is speaking or reply audio is playing. A `needs_input` result asks the caller a question; the call LLM submits a new follow-up task containing the original task ID and the caller's answer. A `progress` reply keeps background work pending so a later main-agent turn can return its result. A task turn that ends without any result, question or progress is reported as unconfirmed.
 
-```
-Connection → ws://<host>/ws/plugin/kira-ai-plugin-phone-call/call
+Task IDs are scoped to the selected session and the tool's allowed task snapshot. Duplicate pending requests and identical results are deduplicated. Normal XML chat messages produced in a call-only task turn are suppressed; explicit tool and root-tag actions retain their normal handling. A mixed turn with ordinary platform messages keeps normal platform replies.
 
-Client → Server:
-  ─ Binary frame: complete VAD-segmented WebM/Opus utterance
-  ─ Text frame:   {"type": "audio_end"}  — trigger pipeline
-  ─ Text frame:   {"type": "clear"}        — reset conversation
+Hanging up cancels the call's STT/LLM/TTS worker, while already delegated main-agent work continues. Late results go to the original session and never to a new call. A ten-minute result deadline reports unconfirmed completion, not proof that the action failed or stopped; it does not automatically repeat actions.
 
-Server → Client (JSON):
-  ─ {"type": "status", "state": "thinking|speaking|idle"}
-  ─ {"type": "transcript", "role": "user", "text": "..."}
-  ─ {"type": "transcript", "role": "assistant", "text": "..."}
-  ─ {"type": "audio", "data": "<base64>", "mime": "audio/mpeg"}
-  ─ {"type": "error", "message": "..."}
-```
+## Connection and execution limits
 
-## 🖥️ Frontend Modules
+This is **automatic turn-taking**, with capture paused during thinking and playback. Full-duplex interruption is not implemented. LLM text and TTS audio are generated per reply, not streamed.
 
-| Module | File | Responsibility |
-|--------|------|----------------|
-| **app.js** | Entry | State management, DOM rendering, event binding |
-| **ws.js** | WebSocket | Connection management, auto-reconnect, messaging |
-| **recorder.js** | Recorder | Microphone capture, browser VAD, automatic segmentation |
-| **persona.js** | Contact | Active persona name and authenticated reference-image loading |
-| **i18n.js** | Language | Chinese and English UI strings |
-| **player.js** | Player | TTS audio queue playback, interrupt support |
+Unexpected disconnects allow **30 seconds** to reconnect to the same call ID, owner, context and pending results without another summary. Explicit hangup ends the call. Call IDs and task routing are in memory: restarting KiraAI or reloading the plugin ends resumability; already archived history/context remain stored. New dials prune closed call/task routing entries older than 24 hours.
 
-## 🔌 Backend Dependencies
+Default bounds include 24,000 history input characters, a 40-second summary request / 55-second preparation deadline, a 100-second voice turn, four model steps with two tools per step, 8 MiB per utterance, 12 retained local turns (older complete turns are pruned above 48,000 content characters), eight pending tasks and 32 total tasks per call. Provider output limits remain controlled by the configured model.
 
-The plugin integrates with KiraAI core services:
+## Configuration
 
-- `self.ctx.persona_mgr.get_persona()` — load character persona
-- `self.ctx.llm_api.speech_to_text()` — STT recognition
-- `self.ctx.get_default_llm_client()` — default LLM client
-- `self.ctx.llm_api.text_to_speech()` — TTS synthesis
+| Field | Description |
+|-------|-------------|
+| `system_prompt` | Additional voice-call instructions; leave empty for the default conversational guidance. Persona and recent-message context are added automatically. |
 
-## 📁 File Structure
+## Development and verification
 
-```
-data/plugins/kira-ai-plugin-phone-call/
-├── __init__.py
-├── main.py              # FastAPI WebSocket + pipeline logic
-├── manifest.json
-├── schema.json          # Plugin config schema
-├── assets/              # Sidebar phone icon
-├── tests/test_web.mjs   # Frontend behavior checks
-├── README.md            # This file (English)
-├── README.zh.md         # Chinese documentation
-└── web/
-    ├── index.html       # Web UI entry
-    ├── style.css        # UI styles
-    ├── icons.svg        # Lucide icon symbols
-    └── js/
-        ├── app.js       # Main entry point
-        ├── ws.js        # WebSocket manager
-        ├── recorder.js  # Microphone recorder
-        ├── persona.js   # Contact metadata and reference image
-        ├── i18n.js      # Chinese and English UI strings
-        └── player.js    # Audio playback queue
-```
+Backend modules are split into `main.py` (transport/hooks), `call.py` (call worker), `history.py` (summary/archive/context), and `bridge.py` (task handoff/tools). Browser JavaScript is split under `web/js/`.
 
-## Verification
-
-Run the frontend behavior checks with Node.js 18 or later:
+Run in a KiraAI checkout with its test dependencies installed, from the KiraAI repository root:
 
 ```bash
-node --test tests/test_web.mjs
+python -m pytest data/plugins/kira-ai-plugin-phone-call/tests/test_calls.py -q
 ```
 
-The tests mock media devices and HTTP responses. They cover UI translation keys, persona authentication and image loading, reply-audio mute, and microphone disposal without accessing real microphones or AI providers.
+From the plugin directory:
 
-## 🔗 Related
+```bash
+node --test tests/test_web.mjs tests/test_app.mjs
+ruff check main.py call.py history.py bridge.py tests/conftest.py tests/test_calls.py
+ruff format --check main.py call.py history.py bridge.py tests/conftest.py tests/test_calls.py
+```
 
-- [KiraAI Documentation](https://docs.kira-ai.top)
-- [KiraAI GitHub](https://github.com/xxynet/KiraAI)
+The checks use an isolated SQLite database, real KiraAI agent executors/workflow and mocked model/media services. They cover linked archives/context, dialing readiness, microphone and playback controls, same-call reconnects, scoped tools, result queuing, late results, cancellation and deduplication. They do not validate real provider quality, hardware, or end-to-end call latency.
 
-Persona requests use the current session cookie first. For sessions that only have a stored Bearer token, the plugin retries with that token after a 401 response; this prevents a stale token from another port from overriding a valid cookie.
+## Links
 
-The page uses locally bundled Lucide SVG icons.
+- [KiraAI documentation](https://docs.kira-ai.top)
+- [KiraAI repository](https://github.com/KiraAI-Dev/KiraAI)

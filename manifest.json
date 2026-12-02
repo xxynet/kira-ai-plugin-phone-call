@@ -2,7 +2,7 @@
     "display_name": "Phone Call",
     "plugin_id": "kira-ai-plugin-phone-call",
     "version": "1.1.2",
-    "core_version": ">=2.29.6",
+    "core_version": ">=3.4.0",
     "author": "xxynet",
     "description": "Real-time voice conversation with AI via browser microphone",
     "repo": "https://github.com/xxynet/kira-ai-plugin-phone-call",

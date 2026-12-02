@@ -1,19 +1,7 @@
-/** Use the current WebUI session before a token stored under another port. */
-async function fetchPersonaResource(path, signal) {
-  const options = { credentials: 'same-origin', cache: 'no-store', signal }
-  const response = await fetch(path, options)
-  if (response.status !== 401) return response
-
-  const token = window.PluginPageContext.getToken()
-  if (!token) return response
-  return fetch(path, {
-    ...options,
-    headers: { Authorization: 'Bearer ' + token },
-  })
-}
+import { fetchWebUI } from './api.js'
 
 export async function loadPersona(signal) {
-  const response = await fetchPersonaResource('/api/personas/active', signal)
+  const response = await fetchWebUI('/api/personas/active', signal)
   if (response.status === 404) return { id: null, name: '', referenceImagePath: null }
   if (!response.ok) {
     const error = new Error('Unable to load active persona')
@@ -31,7 +19,7 @@ export async function loadPersona(signal) {
 
 export async function loadPersonaAvatar(persona, signal) {
   if (!persona.id || !persona.referenceImagePath) return null
-  const response = await fetchPersonaResource(
+  const response = await fetchWebUI(
     '/api/personas/' + encodeURIComponent(persona.id) + '/reference-image',
     signal,
   )
