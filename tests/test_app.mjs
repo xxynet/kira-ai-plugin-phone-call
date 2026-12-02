@@ -6,24 +6,30 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
   const nodes = new Map()
   const element = (id) => {
     if (!nodes.has(id)) nodes.set(id, {
-      dataset:{}, hidden:false, disabled:false, textContent:'', value:'', options:[], handlers:{}, attrs:{},
-      classList:{toggle() {}},
+      dataset:{}, hidden:false, disabled:false, textContent:'', children:[], handlers:{}, attrs:{}, open:false,
+      classList:{values:new Set(), toggle(name, enabled) { enabled ? this.values.add(name) : this.values.delete(name) }},
       setAttribute(key, value) { this.attrs[key] = value },
       removeAttribute() {},
       querySelector() { return {setAttribute() {}} },
       addEventListener(name, callback) { this.handlers[name] = callback },
-      replaceChildren(...items) { this.options = items },
-      add(option) { this.options.push(option) },
+      replaceChildren(...items) { this.children = items },
+      append(...items) { this.children.push(...items) },
+      appendChild(item) { this.append(item) },
+      focus() { document.activeElement = this },
+      showModal() { this.open = true },
+      close() { this.open = false; this.handlers.close?.(); element('session-select').focus() },
+      getBoundingClientRect() { return {left:10, top:10, right:400, bottom:400} },
     })
     return nodes.get(id)
   }
-  element('session-select').options = [{value:'', textContent:''}]
+  element('caption-panel').hidden = true
+  let created = 0
+  const documentHandlers = {}
   globalThis.document = {
     documentElement:{dataset:{}}, getElementById:element,
-    querySelectorAll:() => [], querySelector:element, addEventListener() {},
-  }
-  globalThis.Option = class {
-    constructor(text, value) { this.textContent = text; this.value = value }
+    querySelectorAll:() => [], querySelector:element,
+    createElement:() => element('created-' + created++),
+    addEventListener(name, callback) { documentHandlers[name] = callback },
   }
   const controls = []
   let connected = false
@@ -58,7 +64,10 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
   }
   globalThis.__phoneAppTest = stubs
   let source = await readFile(new URL('../web/js/app.js', import.meta.url), 'utf8')
+  const pickerSource = await readFile(new URL('../web/js/session-picker.js', import.meta.url), 'utf8')
   source = source.replace(/^import .* from '\.\/([\w-]+)\.js'$/gm, (line, name) => {
+    if (name === 'session-picker') return line.replace('./session-picker.js',
+      'data:text/javascript;base64,' + Buffer.from(pickerSource).toString('base64'))
     const exports = Object.keys(stubs[name]).map(key =>
       `export const ${key} = (...args) => globalThis.__phoneAppTest.${name}.${key}(...args)`,
     ).join('\n')
@@ -67,8 +76,26 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
   })
   await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'))
   await new Promise(setImmediate)
-  assert.equal(element('session-select').options[1].value, 'chat:dm:user')
-  element('session-select').value = 'chat:dm:user'
+  await t.test('sessions open in an in-page modal, retain selection on refresh and dismiss on the backdrop', async () => {
+    element('session-select').handlers.click()
+    assert.equal(element('session-modal').open, true)
+    assert.equal(element('session-select').attrs['aria-expanded'], 'true')
+    const option = element('session-list').children[0]
+    assert.equal(document.activeElement, option)
+    assert.equal(option.children[0].textContent, 'Alice')
+    option.handlers.click()
+    assert.equal(element('session-modal').open, false)
+    assert.equal(element('session-value').textContent, 'Alice · chat:dm:user')
+    assert.equal(element('session-select').attrs['aria-expanded'], 'false')
+    await element('btn-refresh-sessions').handlers.click()
+    assert.equal(element('session-value').textContent, 'Alice · chat:dm:user')
+    element('session-select').handlers.click()
+    assert.equal(element('session-list').children[0].attrs['aria-pressed'], 'true')
+    element('session-modal').handlers.click({target:element('session-modal'), clientX:20, clientY:20})
+    assert.equal(element('session-modal').open, true)
+    element('session-modal').handlers.click({target:element('session-modal'), clientX:0, clientY:0})
+    assert.equal(element('session-modal').open, false)
+  })
   try {
     element('btn-call').handlers.click()
     await new Promise(setImmediate)
@@ -77,10 +104,28 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
     assert.equal(element('call-duration').textContent, '00:00')
     assert.equal(listening, false)
     assert.equal(element('session-select').disabled, true)
+    element('session-select').handlers.click()
+    assert.equal(element('session-modal').open, false)
     onMessage({type:'bound', call_id:'stable-call'})
     onMessage({type:'ready', busy:false})
     assert.equal(element('status-text').textContent, 'listening')
     assert.equal(listening, true)
+    await t.test('captions replace the contact area and preserve received text when toggled', () => {
+      element('btn-captions').handlers.click()
+      assert.equal(element('.contact').hidden, true)
+      assert.equal(element('caption-panel').hidden, false)
+      assert.equal(element('app').classList.values.has('captions-visible'), true)
+      onMessage({type:'transcript', role:'assistant', text:'A spoken reply'})
+      assert.equal(element('transcript').children[0].children[1].textContent, 'A spoken reply')
+      element('btn-close-captions').handlers.click()
+      assert.equal(element('.contact').hidden, false)
+      assert.equal(element('caption-panel').hidden, true)
+      element('btn-captions').handlers.click()
+      assert.equal(element('transcript').children.length, 1)
+      documentHandlers.keydown({key:'Escape'})
+      assert.equal(element('.contact').hidden, false)
+      assert.equal(element('btn-captions').attrs['aria-pressed'], 'false')
+    })
     await t.test('muting cancels speech capture and allows task replies without sending microphone audio', async () => {
       onActivity('speech')
       element('btn-mute').handlers.click()

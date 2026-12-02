@@ -18,30 +18,46 @@
     </header>
 
     <main class="call-screen">
-      <section class="contact" aria-labelledby="contact-name">
-        <div id="avatar" class="avatar-ring">
-          <div class="avatar-inner">
-            <span id="avatar-fallback" aria-hidden="true">AI</span>
-            <img id="avatar-image" alt="" hidden>
+      <div class="call-stage">
+        <section class="contact" aria-labelledby="contact-name">
+          <div id="avatar" class="avatar-ring">
+            <div class="avatar-inner">
+              <span id="avatar-fallback" aria-hidden="true">AI</span>
+              <img id="avatar-image" alt="" hidden>
+            </div>
           </div>
-        </div>
-        <h2 id="contact-name">AI</h2>
-        <p class="call-type" data-i18n="voiceCall">语音通话</p>
-        <div class="session-picker">
-          <label for="session-select" data-i18n="session">关联会话</label>
-          <div class="session-picker-row">
-            <select id="session-select" disabled><option value="">请选择会话</option></select>
-            <button id="btn-refresh-sessions" type="button" data-i18n="refreshSessions">刷新</button>
+          <h2 id="contact-name">AI</h2>
+          <p class="call-type" data-i18n="voiceCall">语音通话</p>
+          <div class="session-picker">
+            <span id="session-label" data-i18n="session">关联会话</span>
+            <div class="session-picker-row">
+              <button id="session-select" class="session-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="session-modal" aria-labelledby="session-label session-value" disabled>
+                <span id="session-value">请选择会话</span>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+              </button>
+              <button id="btn-refresh-sessions" type="button" data-i18n="refreshSessions">刷新</button>
+            </div>
           </div>
-        </div>
-        <p id="call-duration" class="call-duration" aria-label="通话时长">00:00</p>
-      </section>
+        </section>
 
-      <div class="call-bottom">
+        <section id="caption-panel" class="caption-panel" aria-labelledby="caption-title" hidden>
+          <div class="caption-header">
+            <h2 id="caption-title" data-i18n="captionTitle">通话字幕</h2>
+            <button id="btn-close-captions" class="icon-button" type="button" aria-label="关闭字幕">
+              <svg class="icon" aria-hidden="true"><use href="./icons.svg#x"></use></svg>
+            </button>
+          </div>
+          <p id="caption-empty" class="caption-empty" data-i18n="captionEmpty">通话开始后，字幕将显示在这里</p>
+          <div id="transcript" class="transcript" role="log" aria-live="polite" aria-relevant="additions"></div>
+        </section>
+
         <div class="call-status" role="status" aria-live="polite">
+          <p id="call-duration" class="call-duration" aria-label="通话时长">00:00</p>
           <div class="waveform" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
           <p id="status-text">准备通话</p>
         </div>
+      </div>
+      <div class="call-bottom">
         <p id="call-error" class="call-error" role="alert" hidden></p>
 
         <div class="controls" aria-label="通话控制">
@@ -68,16 +84,16 @@
       </div>
     </main>
 
-    <aside id="caption-panel" class="caption-panel" aria-labelledby="caption-title" hidden>
-      <div class="caption-header">
-        <h2 id="caption-title" data-i18n="captionTitle">通话字幕</h2>
-        <button id="btn-close-captions" class="icon-button" type="button" aria-label="关闭字幕">
+    <dialog id="session-modal" class="session-modal" aria-labelledby="session-modal-title">
+      <div class="modal-header">
+        <h2 id="session-modal-title" data-i18n="selectSession">请选择会话</h2>
+        <button id="btn-close-sessions" class="icon-button" type="button" aria-label="关闭会话选择">
           <svg class="icon" aria-hidden="true"><use href="./icons.svg#x"></use></svg>
         </button>
       </div>
-      <p id="caption-empty" class="caption-empty" data-i18n="captionEmpty">通话开始后，字幕将显示在这里</p>
-      <div id="transcript" class="transcript" role="log" aria-live="polite" aria-relevant="additions"></div>
-    </aside>
+      <div id="session-list" class="session-list" role="group" aria-labelledby="session-modal-title"></div>
+      <p id="session-empty" class="session-empty" data-i18n="noSessions" hidden>暂无可用会话</p>
+    </dialog>
   </div>
   <script type="module" src="./js/app.js"></script>
 </body>

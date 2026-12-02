@@ -5,6 +5,7 @@ import * as player from './player.js'
 import { setLocale, t } from './i18n.js'
 import { loadPersona, loadPersonaAvatar } from './persona.js'
 import { loadSessions } from './sessions.js'
+import { SessionPicker } from './session-picker.js'
 
 const $ = (id) => document.getElementById(id)
 let state = 'disconnected'
@@ -28,6 +29,7 @@ let callId = null
 let callReady = false
 let boundSession = null
 let sessionsLoading = false
+let sessionPicker
 
 async function refreshSessions() {
   if (callActive || sessionsLoading) return
@@ -37,12 +39,7 @@ async function refreshSessions() {
   const timer = setTimeout(() => controller.abort(), 10000)
   try {
     const sessions = await loadSessions(controller.signal)
-    const selected = $('session-select').value
-    $('session-select').replaceChildren(new Option(t(sessions.length ? 'selectSession' : 'noSessions'), ''))
-    for (const session of sessions) {
-      $('session-select').add(new Option((session.title ? session.title + ' · ' : '') + session.id, session.id))
-    }
-    $('session-select').value = selected
+    sessionPicker.setSessions(sessions)
     if (errorKey === 'sessionsError') clearError()
   } catch {
     showError('', 'sessionsError')
@@ -58,7 +55,7 @@ function setIcon(id, icon) {
 }
 
 function render() {
-  $('session-select').disabled = callActive || ending || sessionsLoading
+  sessionPicker.setDisabled(callActive || ending || sessionsLoading)
   $('btn-refresh-sessions').disabled = callActive || ending || sessionsLoading
   $('app').dataset.state = state
   $('app').dataset.muted = String(micMuted)
@@ -98,8 +95,8 @@ function applyContext(ctx) {
   $('call-duration').setAttribute('aria-label', t('duration'))
   document.querySelector('.controls').setAttribute('aria-label', t('controls'))
   $('btn-close-captions').setAttribute('aria-label', t('closeCaptions'))
-  const placeholder = $('session-select').options[0]
-  placeholder.textContent = t($('session-select').options.length > 1 ? 'selectSession' : 'noSessions')
+  $('btn-close-sessions').setAttribute('aria-label', t('closeSessions'))
+  sessionPicker.render()
   for (const element of document.querySelectorAll('[data-no-speech]')) element.textContent = t('noSpeech')
   render()
 }
@@ -298,7 +295,7 @@ function handleMessage(data) {
 
 async function startCall() {
   if (callActive || ending) return
-  boundSession = $('session-select').value
+  boundSession = sessionPicker.value
   if (!boundSession) {
     showError('', 'sessionRequired')
     return
@@ -383,6 +380,8 @@ async function endCall() {
 }
 
 function showCaptions(visible) {
+  document.querySelector('.contact').hidden = visible
+  $('app').classList.toggle('captions-visible', visible)
   $('caption-panel').hidden = !visible
   $('btn-captions').setAttribute('aria-pressed', String(visible))
   $('btn-captions').setAttribute('aria-expanded', String(visible))
@@ -390,6 +389,7 @@ function showCaptions(visible) {
 }
 
 async function init() {
+  sessionPicker = new SessionPicker(t)
   const ctx = await window.PluginPageContext.ready()
   applyContext(ctx)
   window.PluginPageContext.onContext(applyContext)
