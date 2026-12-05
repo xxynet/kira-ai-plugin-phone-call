@@ -77,6 +77,44 @@
             }
         }
     },
+    "ringback": {
+        "type": "section",
+        "name": "Dialing sound",
+        "hint": "Loop audio on the dialing client while connecting or reconnecting. Changes take effect after reloading the plugin and refreshing the call page.",
+        "locales": {
+            "zh": {
+                "name": "拨号声音",
+                "hint": "在发起拨号的客户端等待接通或重连时循环播放。修改后重载插件并刷新通话页面生效。"
+            }
+        },
+        "collapsed": false,
+        "fields": {
+            "enabled": {
+                "type": "switch",
+                "default": true,
+                "name": "Enable dialing sound",
+                "hint": "Enabled by default. Disable to skip loading and playing the dialing sound; spoken replies are unaffected.",
+                "locales": {
+                    "zh": {
+                        "name": "启用拨号声音",
+                        "hint": "默认开启。关闭后不加载或播放拨号音，不影响语音回复。"
+                    }
+                }
+            },
+            "audio_path": {
+                "type": "string",
+                "default": null,
+                "name": "Dialing audio path",
+                "hint": "Leave empty for the bundled audio. Otherwise enter a local file path on the KiraAI server, absolute or relative to the plugin directory. The browser must support its audio format.",
+                "locales": {
+                    "zh": {
+                        "name": "拨号音频路径",
+                        "hint": "留空使用内置音频。可填写 KiraAI 服务端本地文件的绝对路径，或相对插件目录的路径。音频格式须受浏览器支持。"
+                    }
+                }
+            }
+        }
+    },
     "history": {
         "type": "section",
         "name": "Recent-message summary",

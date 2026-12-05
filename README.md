@@ -20,9 +20,11 @@ English | [简体中文](README.zh.md)
 2. Select the conversation to continue. The selection stays fixed during the call.
 3. Press **Call**, allow the microphone, and wait for the call to connect.
 4. Speak naturally. About 0.8 seconds of silence submits the utterance.
-5. Use Mute, Speaker, Captions or End call as needed. Speaker toggles reply sound; it does not select an output device.
+5. Use Mute, Speaker, Captions or End call as needed. Speaker toggles ringback and reply sound; it does not select an output device.
 
 While the screen shows **Dialing…**, KiraAI reads up to the latest 100 retained messages through `MessageHistoryService` and generates a bounded background summary. Listening and the call timer start only after preparation finishes. The summary is supplied to the call LLM and is not written back as another message. Preparation failure ends dialing and displays the error.
+
+The dialing page loops the ringback tone while connecting or reconnecting. Playback stops when the call is ready, dialing fails, the caller hangs up or the page is left. The Speaker switch controls both ringback and reply sound. The **Dialing sound** settings can disable it or select a local audio file on the KiraAI server using an absolute or plugin-relative path. An empty path uses the bundled `web/audio/aigei-ringback-only.mp3`. An authenticated endpoint supplies the audio once for local browser looping; the browser must support its format. Reload the plugin and refresh the call page after changes. Unreadable custom files display an error while calls remain available.
 
 The page uses the active persona's name, image and character setting, and follows the WebUI language and theme. Missing images fall back to a contact initial. Persona and session HTTP requests use the current cookie first, retrying with the bridge's Bearer token after a 401.
 
@@ -80,6 +82,8 @@ Settings take effect when the plugin is reloaded. Existing configurations contai
 | `models.summary` | `null` | Leave empty to use the linked session LLM independently of the call LLM selection. Used only when history summaries are enabled. |
 | `models.stt` | `null` | Leave empty to use the global default STT model. |
 | `models.tts` | `null` | Leave empty to use the global default TTS model. Voice and provider parameters follow that model configuration. |
+| `ringback.enabled` | `true` | Load and play dialing audio; disabling does not affect spoken replies. Older configurations without this section keep dialing sound enabled to preserve the existing behavior. |
+| `ringback.audio_path` | `null` | Empty uses bundled audio; accepts an absolute server-local path or a path relative to the plugin directory. Reload the plugin and refresh the call page after changes. |
 | `history.enabled` | `true` | Disable to skip reading and summarizing history while dialing. Voice-call messages are still saved. |
 | `history.message_limit` | `100` | 1–200 most recent archive records, including notices that are skipped from the summary. |
 | `history.input_chars` | `24000` | 1,000–100,000 characters. Keeps the most recent history within this input budget. |

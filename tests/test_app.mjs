@@ -40,9 +40,12 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
   let listening = false
   let playing = false
   let captureMuted = false
+  let ringing = false
+  let ringbackMuted = false
+  const windowHandlers = {}
   globalThis.window = {
     PluginPageContext:{ready:async () => ({locale:'zh', isDark:false}), onContext() {}},
-    addEventListener() {},
+    addEventListener(name, callback) { windowHandlers[name] = callback },
   }
   const stubs = {
     ws:{
@@ -58,6 +61,7 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
       dispose:async () => { listening = false },
     },
     player:{onStateChange() {}, isPlaying:() => playing, stopAll() {}, setMuted() {}, enqueue() {}},
+    ringback:{load:async () => {}, dispose() { ringing = false }, start() { ringing = true }, stop() { ringing = false }, setMuted(value) { ringbackMuted = value }},
     i18n:{setLocale() {}, t:key => key},
     persona:{loadPersona:async () => ({name:'Fixture', id:null}), loadPersonaAvatar:async () => null},
     sessions:{loadSessions:async () => [{id:'chat:dm:user', title:'Alice'}]},
@@ -101,13 +105,20 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
     await new Promise(setImmediate)
     assert.deepEqual(controls.at(-1), {type:'start', session_id:'chat:dm:user'})
     assert.equal(element('status-text').textContent, 'connecting')
+    assert.equal(ringing, true)
+    element('btn-speaker').handlers.click()
+    assert.equal(ringbackMuted, true)
+    element('btn-speaker').handlers.click()
+    assert.equal(ringbackMuted, false)
     assert.equal(element('call-duration').textContent, '00:00')
     assert.equal(listening, false)
     assert.equal(element('session-select').disabled, true)
     element('session-select').handlers.click()
     assert.equal(element('session-modal').open, false)
     onMessage({type:'bound', call_id:'stable-call'})
+    assert.equal(ringing, true)
     onMessage({type:'ready', busy:false})
+    assert.equal(ringing, false)
     assert.equal(element('status-text').textContent, 'listening')
     assert.equal(listening, true)
     await t.test('captions replace the contact area and preserve received text when toggled', () => {
@@ -167,17 +178,42 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
     assert.ok(controls.at(-1).utterance_id)
     connected = false
     onStatus('disconnected')
+    assert.equal(ringing, true)
     connected = true
     onStatus('connected')
     assert.deepEqual(controls.at(-1), {type:'start', call_id:'stable-call'})
     assert.equal(listening, false)
     onMessage({type:'ready', busy:false})
+    assert.equal(ringing, false)
     assert.equal(listening, true)
+    await t.test('hanging up or failing during dialing stops the ringback tone', async () => {
+      await element('btn-call').handlers.click()
+      element('btn-call').handlers.click()
+      await new Promise(setImmediate)
+      assert.equal(ringing, true)
+      await element('btn-call').handlers.click()
+      assert.equal(ringing, false)
+      element('btn-call').handlers.click()
+      await new Promise(setImmediate)
+      assert.equal(ringing, true)
+      onMessage({type:'error', fatal:true, message:'Fixture preparation failure'})
+      assert.equal(ringing, false)
+      await new Promise(setImmediate)
+    })
+    await t.test('leaving the page during dialing stops the ringback tone', async () => {
+      element('btn-call').handlers.click()
+      await new Promise(setImmediate)
+      assert.equal(ringing, true)
+      windowHandlers.pagehide()
+      assert.equal(ringing, false)
+      await new Promise(setImmediate)
+    })
   } finally {
-    element('btn-call').handlers.click()
+    if (connected) element('btn-call').handlers.click()
     await new Promise(setImmediate)
     assert.equal(controls.at(-1).type, 'hangup')
     assert.equal(listening, false)
+    assert.equal(ringing, false)
     delete globalThis.__phoneAppTest
   }
 })

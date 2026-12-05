@@ -3,8 +3,11 @@
 import asyncio
 import contextlib
 import json
+import stat
+from pathlib import Path
 
-from fastapi import WebSocket, WebSocketDisconnect
+from fastapi import HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response
 
 from core.chat.message_utils import MessageChain
 from core.plugin import BasePlugin, PageMenu, PluginPage, Priority, logger, on, register
@@ -24,6 +27,31 @@ class PhoneCallPlugin(BasePlugin):
 
     async def initialize(self):
         logger.info("[phone-call] plugin initialized")
+
+    @register.api("GET", "/ringback/audio", auth=True)
+    async def ringback_audio(self):
+        if not self.settings.ringback.enabled:
+            return Response(status_code=204)
+        path = Path(
+            self.settings.ringback.audio_path or "web/audio/aigei-ringback-only.mp3"
+        ).expanduser()
+        if not path.is_absolute():
+            path = Path(__file__).parent / path
+        try:
+            file_stat = await asyncio.to_thread(path.stat)
+        except OSError as exc:
+            logger.exception("[phone-call] unable to read ringback audio: %s", path)
+            raise HTTPException(
+                status_code=404 if isinstance(exc, FileNotFoundError) else 500,
+                detail=f"Unable to read ringback audio: {path}\n{exc}",
+            ) from exc
+        if not stat.S_ISREG(file_stat.st_mode):
+            message = f"Ringback audio path is not a regular file: {path}"
+            logger.error("[phone-call] %s", message)
+            raise HTTPException(status_code=404, detail=message)
+        return FileResponse(
+            path, stat_result=file_stat, headers={"Cache-Control": "no-store"}
+        )
 
     async def terminate(self):
         await asyncio.gather(*(call.close() for call in list(self.calls.values())))

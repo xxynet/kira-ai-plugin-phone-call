@@ -120,6 +120,69 @@ test('reply mute affects current and queued audio; stale playback cannot interru
   assert.equal(finished, 1)
 })
 
+test('ringback loops only once per dialing attempt and stale playback cannot stop a new attempt', async () => {
+  const clips = []
+  globalThis.Audio = class {
+    constructor(src) { this.src = src; clips.push(this) }
+    play() { return new Promise((resolve, reject) => { this.reject = reject }) }
+    pause() { this.paused = true }
+  }
+  const ringback = await fresh('ringback')
+  const requests = []
+  globalThis.fetch = async (path) => {
+    requests.push(path)
+    return new Response('fixture ringback', {headers:{'Content-Type':'audio/mpeg'}})
+  }
+  await ringback.load(new AbortController().signal)
+  assert.deepEqual(requests, ['/api/plugin/kira-ai-plugin-phone-call/ringback/audio'])
+  ringback.setMuted(true)
+  ringback.start()
+  ringback.start()
+  assert.equal(clips.length, 1)
+  assert.ok(clips[0].src.startsWith('blob:'))
+  assert.equal(clips[0].loop, true)
+  assert.equal(clips[0].muted, true)
+  ringback.setMuted(false)
+  assert.equal(clips[0].muted, false)
+  const staleError = clips[0].onerror
+  ringback.stop()
+  assert.equal(clips[0].paused, true)
+  assert.equal(clips[0].currentTime, 0)
+  assert.equal(clips[0].onerror, null)
+  ringback.start()
+  clips[0].reject(new DOMException('Playback stopped', 'AbortError'))
+  staleError(new Error('Old audio failed'))
+  await new Promise(setImmediate)
+  assert.equal(clips[1].paused, undefined)
+  ringback.stop()
+  assert.equal(clips[1].paused, true)
+  ringback.dispose()
+  ringback.start()
+  assert.equal(clips.length, 2)
+})
+
+test('disabled, missing or cancelled ringback audio never starts playback', async () => {
+  let clips = 0
+  globalThis.Audio = class { constructor() { clips++ } }
+  const ringback = await fresh('ringback')
+  globalThis.fetch = async () => new Response(null, {status:204})
+  await ringback.load(new AbortController().signal)
+  ringback.start()
+  assert.equal(clips, 0)
+  globalThis.fetch = async () => new Response('Audio path does not exist', {status:404})
+  await assert.rejects(ringback.load(new AbortController().signal), /404.*Audio path does not exist/)
+  ringback.start()
+  assert.equal(clips, 0)
+  const controller = new AbortController()
+  globalThis.fetch = async () => {
+    controller.abort()
+    return new Response('cancelled audio')
+  }
+  await assert.rejects(ringback.load(controller.signal), {name:'AbortError'})
+  ringback.start()
+  assert.equal(clips, 0)
+})
+
 test('microphone mute disables the track and discards a pending utterance; disposal detaches events', async () => {
   const originalPerformance = globalThis.performance
   let now = 1
