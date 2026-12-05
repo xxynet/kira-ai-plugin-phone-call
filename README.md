@@ -61,7 +61,7 @@ Results are archived and appended to the original session before they are queued
 
 Task IDs are scoped to the selected session and the tool's allowed task snapshot. Duplicate pending requests and identical results are deduplicated. Normal XML chat messages produced in a call-only task turn are suppressed; explicit tool and root-tag actions retain their normal handling. A mixed turn with ordinary platform messages keeps normal platform replies.
 
-Hanging up cancels the call's STT/LLM/TTS worker, while already delegated main-agent work continues. Late results go to the original session and never to a new call. A ten-minute result deadline reports unconfirmed completion, not proof that the action failed or stopped; it does not automatically repeat actions.
+Hanging up cancels the call's STT/LLM/TTS worker, while already delegated main-agent work continues. Progress, questions and final results still use `reply_to_call`: they are saved to the original session, then their text is sent directly through that session's message route, never to a new call. The main agent should not repeat the report in normal chat. Identical successfully sent reports are deduplicated. A delivery failure preserves the archived result and returns the full error; submitting the same reply again retries only delivery, without repeating the task or archive write. A ten-minute result deadline reports unconfirmed completion, not proof that the action failed or stopped; it does not automatically repeat actions. New replies are rejected after that deadline.
 
 ## Connection and execution limits
 

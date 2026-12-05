@@ -77,39 +77,51 @@ class PhoneCallPlugin(BasePlugin):
         if not requests:
             return
         request.tool_set.add(ReplyToCallTool(self.bridge, event.sid, requests))
-        request.system_prompt.append(
-            Prompt(
-                "These tasks came from a voice call, not a new text message. "
-                "Complete them using this session's normal tools and permissions. "
-                "Use reply_to_call(request_id, message, status) for progress, questions "
-                "and the final result; accepted delegation is not task completion. "
-                "For call-only turns, normal chat output is not delivered to the "
-                "platform. Explicitly requested platform actions remain available. "
-                "A progress reply may keep background work pending across turns. "
-                "Do not restart a task merely because it is listed here; return actual "
-                "updates or results when available. Tasks scoped to this session:\n"
-                + json.dumps(
-                    [
-                        {
-                            "request_id": identity,
-                            "status": self.bridge.tasks[identity].status,
-                            "task_preview": self.bridge.tasks[identity].description[
-                                :1200
-                            ],
-                            "preview_truncated": len(
-                                self.bridge.tasks[identity].description
-                            )
-                            > 1200,
-                        }
-                        for identity in requests
-                    ],
-                    ensure_ascii=False,
-                ),
-                name="phone_call_tasks",
-                source="kira-ai-plugin-phone-call",
-                persist=False,
-            )
+        task_prompt = Prompt(
+            "These tasks came from a voice call in this session, not a new text message. "
+            "Complete them using this session's normal tools and permissions. "
+            "Use reply_to_call(request_id, message, status) for progress, questions "
+            "and the final result; accepted delegation is not task completion. "
+            "During the call, replies are queued for the voice-call assistant. "
+            "After the call ends, reply_to_call sends the reply directly to this session. "
+            "Do not repeat the same report in normal chat. For call-only turns, normal "
+            "chat output is not delivered to the platform. Explicitly requested platform "
+            "actions remain available. "
+            "A progress reply may keep background work pending across turns. "
+            "Do not restart a task merely because it is listed here; return actual "
+            "updates or results when available. Tasks scoped to this session:\n"
+            + json.dumps(
+                [
+                    {
+                        "request_id": identity,
+                        "status": self.bridge.tasks[identity].status,
+                        "call_active": self.calls[
+                            self.bridge.tasks[identity].call_id
+                        ].active,
+                        "task_preview": self.bridge.tasks[identity].description[:1200],
+                        "preview_truncated": len(
+                            self.bridge.tasks[identity].description
+                        )
+                        > 1200,
+                    }
+                    for identity in requests
+                ],
+                ensure_ascii=False,
+            ),
+            name="chat_env",
+            source="kira-ai-plugin-phone-call",
+            persist=False,
         )
+        for index, prompt in enumerate(request.system_prompt):
+            if isinstance(prompt, Prompt) and prompt.name == "chat_env":
+                request.system_prompt[index] = Prompt(
+                    prompt.to_string() + task_prompt.to_string(),
+                    name="chat_env",
+                    source=prompt.source,
+                    end=None,
+                    persist=False,
+                )
+                break
 
     @on.after_xml_parse(priority=Priority.LOW)
     async def route_call_output(self, event, actions):
