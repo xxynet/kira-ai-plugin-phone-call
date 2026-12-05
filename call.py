@@ -48,6 +48,9 @@ class CallSession:
         self.ready = False
         self.busy = False
         self.available = False
+        self.listening = False
+        self.silence_started = None
+        self.silence_prompts = 0
         self.closed_at = 0
         self.ws = None
         self.outbox = deque()
@@ -92,7 +95,7 @@ class CallSession:
                 self.disconnect_timer.cancel()
                 self.disconnect_timer = None
             self.ws = ws
-            self.available = False
+            self.set_availability(False)
             if await self._send_frame(
                 {"type": "bound", "call_id": self.id, "session_id": self.session.sid}
             ):
@@ -105,7 +108,7 @@ class CallSession:
 
     def detach(self):
         self.ws = None
-        self.available = False
+        self.set_availability(False)
         if self.active:
             if self.disconnect_timer:
                 self.disconnect_timer.cancel()
@@ -118,6 +121,7 @@ class CallSession:
 
     async def close(self):
         self.active = False
+        self.set_availability(False)
         self.closed_at = time.time()
         if self.disconnect_timer:
             self.disconnect_timer.cancel()
@@ -159,6 +163,45 @@ class CallSession:
         )
         self.playbacks.discard(record_id)
 
+    def set_availability(self, available, *, listening=False):
+        self.available = available
+        listening = (
+            available
+            and listening
+            and self.ready
+            and self.active
+            and self.ws is not None
+            and not self.busy
+            and not self.playbacks
+        )
+        if listening and not self.listening:
+            self.silence_started = time.monotonic()
+        elif not listening:
+            self.silence_started = None
+        self.listening = listening
+        self.wake.set()
+
+    def _silence_timeout(self):
+        if (
+            not self.settings.silence.enabled
+            or not self.active
+            or not self.ready
+            or self.ws is None
+            or not self.available
+            or not self.listening
+            or self.busy
+            or self.audio
+            or self.results
+            or self.playbacks
+            or self.silence_started is None
+            or self.silence_prompts >= self.settings.silence.max_prompts
+        ):
+            return None
+        return max(
+            0,
+            self.settings.silence.timeout - (time.monotonic() - self.silence_started),
+        )
+
     def submit_audio(self, audio, mime, utterance_id):
         if (
             not isinstance(utterance_id, str)
@@ -180,7 +223,8 @@ class CallSession:
         }:
             raise ValueError("Unsupported recording format")
         self.seen.add(utterance_id)
-        self.available = False
+        self.set_availability(False)
+        self.silence_prompts = 0
         self.audio.append((audio, mime))
         self.wake.set()
 
@@ -189,6 +233,8 @@ class CallSession:
             raise ValueError("Wait for the current reply before clearing the call")
         # Local reset must never delete the selected session's archive or memory.
         self.turns.clear()
+        self.set_availability(False)
+        self.silence_prompts = 0
         await self.send({"type": "cleared"})
 
     async def run(self):
@@ -218,7 +264,12 @@ class CallSession:
             self.ready = True
             await self.send({"type": "ready", "busy": False})
             while self.active:
-                await self.wake.wait()
+                timeout = self._silence_timeout()
+                if timeout is None:
+                    await self.wake.wait()
+                else:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self.wake.wait(), timeout)
                 self.wake.clear()
                 if self.ws is None:
                     continue
@@ -226,10 +277,13 @@ class CallSession:
                     item = ("audio", self.audio.popleft())
                 elif self.available and self.results:
                     item = ("result", self.results.popleft())
+                elif self._silence_timeout() == 0:
+                    item = ("silence", None)
+                    self.silence_prompts += 1
                 else:
                     continue
                 self.busy = True
-                self.available = False
+                self.set_availability(False)
                 await self.send({"type": "status", "state": "thinking"})
                 try:
                     await asyncio.wait_for(
@@ -298,6 +352,15 @@ class CallSession:
             await self.history.write("user", text)
             await self.send({"type": "transcript", "role": "user", "text": text})
             prompt = f"[User speaking in this voice call]\n{text}"
+        elif kind == "silence":
+            prompt = (
+                "[Internal silence timer, not caller speech]\n"
+                "The caller has been quiet while the call was listening. "
+                "Say one brief, natural sentence to gently continue the conversation, "
+                "using the existing context and persona. Do not invent caller speech, "
+                "new requests or task results. Do not start or repeat actions. "
+                "Avoid pressuring the caller or repeating earlier check-ins."
+            )
         else:
             prompt = f"[Internal main-agent task result, not caller speech]\n{payload}\nBriefly explain the result or ask its question."
 
@@ -321,7 +384,7 @@ class CallSession:
             request=LLMRequest(
                 tool_set=ToolSet(
                     [RequestMainAgentTool(self.plugin.bridge, self)]
-                    if self.settings.tasks.enabled
+                    if self.settings.tasks.enabled and kind != "silence"
                     else []
                 )
             ),

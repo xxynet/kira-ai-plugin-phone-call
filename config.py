@@ -47,6 +47,12 @@ class RingbackSettings(SettingsGroup):
         return value.strip()
 
 
+class SilenceSettings(SettingsGroup):
+    enabled: StrictBool = True
+    timeout: float = Field(default=30, ge=0.1, le=3600, strict=True)
+    max_prompts: StrictInt = Field(default=1, ge=1, le=10)
+
+
 class HistorySettings(SettingsGroup):
     enabled: StrictBool = True
     message_limit: StrictInt = Field(default=100, ge=1, le=200)
@@ -95,6 +101,7 @@ class CallSettings(SettingsGroup):
     system_prompt: str | None = None
     models: ModelSettings = Field(default_factory=ModelSettings)
     ringback: RingbackSettings = Field(default_factory=RingbackSettings)
+    silence: SilenceSettings = Field(default_factory=SilenceSettings)
     history: HistorySettings = Field(default_factory=HistorySettings)
     conversation: ConversationSettings = Field(default_factory=ConversationSettings)
     tasks: TaskSettings = Field(default_factory=TaskSettings)

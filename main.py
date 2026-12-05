@@ -220,8 +220,10 @@ class PhoneCallPlugin(BasePlugin):
                     )
                     audio.clear()
                 elif kind == "availability":
-                    call.available = data.get("available") is True
-                    call.wake.set()
+                    call.set_availability(
+                        data.get("available") is True,
+                        listening=data.get("listening") is True,
+                    )
                 elif kind == "playback_done":
                     await call.finish_playback(data.get("id"), data.get("status"))
                 elif kind == "clear":
