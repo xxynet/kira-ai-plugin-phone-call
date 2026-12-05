@@ -20,7 +20,7 @@ from core.provider import LLMRequest
 from core.utils.common_utils import speech_to_text, text_to_speech
 
 from .bridge import RequestMainAgentTool
-from .history import CallHistory, SessionDeletedError, summarize
+from .history import CallHistory, SessionDeletedError, complete_write, summarize
 
 DEFAULT_PROMPT = (
     "You are speaking with a user in a voice call. Keep replies concise, natural and warm. "
@@ -129,6 +129,7 @@ class CallSession:
         await self._finish_pending()
 
         self.outbox.clear()
+        await complete_write(self.plugin.bridge.end_call(self))
 
     async def _finish_pending(self):
         async with self.playback_lock:
@@ -264,6 +265,7 @@ class CallSession:
             self.active = False
             self.closed_at = time.time()
             await self._finish_pending()
+            await complete_write(self.plugin.bridge.end_call(self))
 
     async def _turn(self, kind, payload):
         if (

@@ -32,7 +32,6 @@ async def plugin(tmp_path):
     from phone_call_under_test.main import PhoneCallPlugin
 
     from core.chat.message_history import MessageHistoryService
-    from core.chat.message_utils import KiraIMSentResult
     from core.chat.session_manager import SessionManager
     from core.db.db_mgr import DatabaseManager
     from core.db.service import DatabaseService
@@ -71,7 +70,6 @@ async def plugin(tmp_path):
             get_default_stt=lambda: model, get_default_tts=lambda: model
         ),
         publish_notice=AsyncMock(),
-        send_message_chain=AsyncMock(return_value=KiraIMSentResult()),
     )
     instance = PhoneCallPlugin(ctx, {})
     instance.test_session = session

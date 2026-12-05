@@ -3,17 +3,17 @@
 import asyncio
 import json
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from phone_call_under_test import call as call_module
-from phone_call_under_test.bridge import TASK_KEY, ReplyToCallTool
+from phone_call_under_test.bridge import ENDED_KEY, TASK_KEY, ReplyToCallTool
 from phone_call_under_test.config import TaskSettings
 from phone_call_under_test.history import complete_write, summarize
 
 from core.agent.tool import ToolSet
 from core.chat.message_elements import Record, Text
-from core.chat.message_utils import KiraIMMessage, KiraIMSentResult, MessageChain
+from core.chat.message_utils import KiraIMMessage, MessageChain
 from core.chat.session import User
 from core.prompt_manager import Prompt
 from core.provider import LLMRequest, LLMResponse
@@ -223,71 +223,124 @@ async def test_call_tasks_follow_chat_environment_position_without_changing_hist
     assert environment.render_template
 
 
-@pytest.mark.parametrize("status", ["progress", "needs_input", "completed", "failed"])
-async def test_late_result_is_reported_to_original_session_and_never_a_new_call(
+@pytest.mark.parametrize("status", ["pending", "progress", "needs_input"])
+async def test_hangup_hands_unfinished_tasks_back_to_original_session_once(
     plugin, call, status
 ):
     request = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    if status != "pending":
+        await plugin.bridge.reply(call.session.sid, request, "update", status)
+    previous_results = list(call.results)
+    previous_records = await call.ctx.message_history.list_messages(call.session.sid)
+    await call.close()
     await call.close()
     from phone_call_under_test.call import CallSession
 
     new_call = CallSession(plugin, call.session, "admin")
     plugin.calls[new_call.id] = new_call
-    result = await plugin.bridge.reply(call.session.sid, request, "late result", status)
-    await plugin.bridge.reply(call.session.sid, request, "late result", status)
-    assert "reported in its session" in result
-    plugin.ctx.send_message_chain.assert_awaited_once()
-    target, chain = plugin.ctx.send_message_chain.await_args.args
+    assert plugin.ctx.publish_notice.await_count == 2
+    target, chain = plugin.ctx.publish_notice.await_args.args
     assert target.sid == call.session.sid
-    assert chain[0].text == "late result"
-    assert not call.results and not new_call.results
+    assert "通话已结束 / Voice call ended" in chain[0].text
+    assert "normal chat replies, not reply_to_call" in chain[0].text
+    assert request in chain[0].text
+    assert f'"status": "{status}"' in chain[0].text
+    assert plugin.ctx.publish_notice.await_args.kwargs["extra"] == {ENDED_KEY: call.id}
+    assert plugin.bridge.tasks[request].status == "handed_off"
+    assert request not in plugin.bridge.timeouts
+    assert not plugin.bridge.pending_requests(call.session.sid)
+    late = await plugin.bridge.reply(
+        call.session.sid, request, "late result", "completed"
+    )
+    assert "using normal chat replies" in late
+    assert list(call.results) == previous_results and not new_call.results
     records = await call.ctx.message_history.list_messages(call.session.sid)
-    assert len(records.messages) == 1
-    assert records.messages[0].is_notice
-    assert call.id in records.messages[0].chain[0].text
-    memory = await call.ctx.message_history.get_linked_memory(records.messages[0])
-    assert "非用户发言" in memory["content"]
+    assert len(records.messages) == len(previous_records.messages)
+    original_event = task_event(call, request)
+    next_request = LLMRequest(
+        tool_set=ToolSet(), system_prompt=[Prompt("Environment", name="chat_env")]
+    )
+    await plugin.inject_call_reply(original_event, next_request)
+    assert next_request.tool_set.get("reply_to_call") is None
+    await plugin.finish_call_tasks(original_event, None)
+    actions = [MessageChain([Text("report in this session")])]
+    await plugin.route_call_output(original_event, actions)
+    assert len(actions) == 1
+    assert plugin.bridge.tasks[request].status == "handed_off"
+    notice_event = NS(
+        message=NS(is_notice=True, extra={ENDED_KEY: call.id}),
+        session=call.session,
+        trigger=Mock(),
+    )
+    await plugin.trigger_call_task(notice_event)
+    notice_event.trigger.assert_called_once_with(force=True)
+    notice_event.trigger.reset_mock()
+    notice_event.session = NS(sid="other:dm:user")
+    await plugin.trigger_call_task(notice_event)
+    notice_event.trigger.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        OSError("adapter connection lost"),
-        TimeoutError("adapter send timed out"),
-        KiraIMSentResult(ok=False, err="adapter permission denied"),
-    ],
-)
-async def test_failed_session_report_can_retry_without_repeating_task_or_archive(
-    plugin, call, failure
+@pytest.mark.parametrize("status", [None, "completed", "failed"])
+async def test_hangup_without_unfinished_tasks_does_not_publish_notice(plugin, call, status):
+    if status:
+        request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+        await plugin.bridge.reply(call.session.sid, request_id, "result", status)
+    notice_count = plugin.ctx.publish_notice.await_count
+    await call.close()
+    await call.close()
+    assert plugin.ctx.publish_notice.await_count == notice_count
+
+
+async def test_disconnect_keeps_task_in_call_until_reconnect_window_expires(plugin, call):
+    from phone_call_under_test.config import TimeoutSettings
+
+    request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    call.settings = plugin.settings.model_copy(
+        update={"timeouts": TimeoutSettings(reconnect=0)}
+    )
+    call.detach()
+    assert call.active
+    assert plugin.ctx.publish_notice.await_count == 1
+    await asyncio.wait_for(call.disconnect_timer, 3)
+    assert not call.active
+    assert plugin.bridge.tasks[request_id].status == "handed_off"
+    assert plugin.ctx.publish_notice.await_count == 2
+
+
+async def test_hangup_notice_failure_can_be_retried_without_restarting_tasks(
+    plugin, call
 ):
     request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    plugin.ctx.publish_notice.side_effect = OSError("notice queue unavailable")
+    with pytest.raises(OSError, match="notice queue unavailable"):
+        await call.close()
+    assert plugin.bridge.tasks[request_id].status == "pending"
+    plugin.ctx.publish_notice.side_effect = None
     await call.close()
-    plugin.ctx.send_message_chain.side_effect = [failure, KiraIMSentResult()]
-    with pytest.raises((OSError, RuntimeError), match="adapter"):
-        await plugin.bridge.reply(call.session.sid, request_id, "finished", "completed")
-    task = plugin.bridge.tasks[request_id]
-    assert task.status == "completed"
-    assert ("completed", "finished") in task.pending_reports
-    await plugin.bridge.reply(call.session.sid, request_id, "finished", "completed")
-    await plugin.bridge.reply(call.session.sid, request_id, "finished", "completed")
-    assert not task.pending_reports
-    assert plugin.ctx.send_message_chain.await_count == 2
-    plugin.ctx.publish_notice.assert_awaited_once()
+    assert plugin.bridge.tasks[request_id].status == "handed_off"
+    assert plugin.ctx.publish_notice.await_count == 3
+    assert plugin.ctx.publish_notice.call_args_list[0].kwargs["extra"] == {
+        TASK_KEY: request_id
+    }
+    assert plugin.ctx.publish_notice.call_args_list[-1].kwargs["extra"] == {
+        ENDED_KEY: call.id
+    }
     records = await call.ctx.message_history.list_messages(call.session.sid)
-    assert len(records.messages) == 1
+    assert not records.messages
 
 
-async def test_timeout_after_hangup_is_reported_without_claiming_action_stopped(
+async def test_hangup_stops_call_result_timeout_after_handing_back_tasks(
     plugin, call, monkeypatch
 ):
     monkeypatch.setattr(plugin.bridge, "settings", TaskSettings(timeout=0.1))
     request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
+    timer = plugin.bridge.timeouts[request_id]
     await call.close()
-    await until(lambda: plugin.ctx.send_message_chain.await_count == 1)
-    assert plugin.bridge.tasks[request_id].status == "failed"
-    target, chain = plugin.ctx.send_message_chain.await_args.args
-    assert target.sid == call.session.sid
-    assert "Work may still be running" in chain[0].text
+    await asyncio.gather(timer, return_exceptions=True)
+    assert timer.cancelled()
+    assert plugin.bridge.tasks[request_id].status == "handed_off"
+    assert not plugin.bridge.timeouts
+    assert plugin.ctx.publish_notice.await_count == 2
     assert not call.results
 
 
@@ -320,7 +373,6 @@ async def test_background_task_can_reply_in_a_later_main_agent_turn(plugin, call
     await plugin.bridge.reply(
         call.session.sid, request_id, "Work started in the background", "progress"
     )
-    plugin.ctx.send_message_chain.assert_not_awaited()
     await plugin.finish_call_tasks(task_event(call, request_id), None)
     assert plugin.bridge.tasks[request_id].status == "progress"
     later_event = NS(
@@ -637,7 +689,6 @@ async def test_late_task_result_does_not_restore_a_deleted_session(plugin, call)
     assert not call.results
     assert await call.ctx.session_mgr.get_session(call.session.sid) is None
     assert not (await call.ctx.message_history.list_messages(call.session.sid)).messages
-    plugin.ctx.send_message_chain.assert_not_awaited()
 
 
 async def test_missing_task_result_expires_without_claiming_action_failure(
@@ -650,7 +701,7 @@ async def test_missing_task_result_expires_without_claiming_action_failure(
     assert request_id not in plugin.bridge.timeouts
 
 
-@pytest.mark.parametrize("hangup", [False, True])
+@pytest.mark.parametrize("hangup", [False, "before", "during"])
 async def test_real_main_workflow_executes_reply_tool_and_preserves_session_memory(
     plugin, call, monkeypatch, hangup
 ):
@@ -667,6 +718,8 @@ async def test_real_main_workflow_executes_reply_tool_and_preserves_session_memo
     request_id = json.loads(await plugin.bridge.request(call, "check the schedule"))[
         "request_id"
     ]
+    if hangup == "before":
+        await call.close()
     handoff = plugin.ctx.publish_notice.await_args
     event = KiraMessageBatchEvent(
         supported_elements=["text"],
@@ -725,7 +778,14 @@ async def test_real_main_workflow_executes_reply_tool_and_preserves_session_memo
     started = asyncio.Event()
     finish = asyncio.Event()
 
+    if hangup == "before":
+        responses = iter(
+            [LLMResponse("<msg><text>Your meeting is at 10.</text></msg>")]
+        )
+
     async def chat(_request):
+        if hangup == "before":
+            assert _request.tool_set.get("reply_to_call") is None
         started.set()
         await finish.wait()
         return next(responses)
@@ -754,14 +814,14 @@ async def test_real_main_workflow_executes_reply_tool_and_preserves_session_memo
         db=NS(add_telemetry_llm_usage=AsyncMock()),
     )
     services.message_delivery.parse_xml = AsyncMock(
-        return_value=[MessageChain([Text("incidental")])]
+        return_value=[MessageChain([Text("Your meeting is at 10.")])]
     )
     services.message_router.send_message_chain = AsyncMock()
     workflow = DefaultIMWorkflow(services)
     running = asyncio.create_task(workflow.handle_batch_event(event))
     try:
         await asyncio.wait_for(started.wait(), 3)
-        if hangup:
+        if hangup == "during":
             await call.close()
             assert not running.done()
         finish.set()
@@ -769,19 +829,23 @@ async def test_real_main_workflow_executes_reply_tool_and_preserves_session_memo
     finally:
         running.cancel()
         await asyncio.gather(running, return_exceptions=True)
-    assert plugin.bridge.tasks[request_id].status == "completed"
+    assert plugin.bridge.tasks[request_id].status == (
+        "handed_off" if hangup else "completed"
+    )
     if hangup:
         assert not call.results
-        plugin.ctx.send_message_chain.assert_awaited_once()
-        target, chain = plugin.ctx.send_message_chain.await_args.args
+        assert plugin.ctx.publish_notice.await_count == 2
+        services.message_router.send_message_chain.assert_awaited_once()
+        target, chain = services.message_router.send_message_chain.await_args.args
         assert target.sid == call.session.sid
         assert chain[0].text == "Your meeting is at 10."
     else:
         assert "Your meeting is at 10." in call.results[0]
-        plugin.ctx.send_message_chain.assert_not_awaited()
-    assert plugin.test_model.chat.await_count == 2
-    services.message_router.send_message_chain.assert_not_awaited()
+        services.message_router.send_message_chain.assert_not_awaited()
+    assert plugin.test_model.chat.await_count == (1 if hangup == "before" else 2)
     session = await plugin.ctx.session_mgr.get_session(call.session.sid)
     content = str(session.content)
-    assert "通话任务交接" in content and "通话任务回传" in content
+    assert ("通话已结束" if hangup == "before" else "通话任务交接") in content
+    if not hangup:
+        assert "通话任务回传" in content
     assert "reply_to_call" in content

@@ -16,6 +16,7 @@ from .config import TaskSettings
 from .history import SessionDeletedError, complete_write
 
 TASK_KEY = "phone_call_request"
+ENDED_KEY = "phone_call_ended"
 
 
 @dataclass
@@ -27,7 +28,6 @@ class CallTask:
     status: str = "pending"
     created_at: float = field(default_factory=time.time)
     replies: set = field(default_factory=set)
-    pending_reports: set = field(default_factory=set)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -104,9 +104,78 @@ class CallBridge:
     def is_call_only(self, event):
         return bool(event.messages) and all(
             message.is_notice
-            and (message.extra or {}).get(TASK_KEY) in self.event_requests(event)
+            and (request_id := (message.extra or {}).get(TASK_KEY))
+            in self.event_requests(event)
+            and self.calls[self.tasks[request_id].call_id].active
             for message in event.messages
         )
+
+    async def end_call(self, call):
+        tasks = [
+            task
+            for task in self.tasks.values()
+            if task.call_id == call.id
+            and task.status in {"pending", "progress", "needs_input"}
+        ]
+        if not tasks:
+            return
+        previous = [(task, task.status) for task in tasks]
+        for task in tasks:
+            task.status = "handed_off"
+            timer = self.timeouts.pop(task.id, None)
+            if timer is not None and timer is not asyncio.current_task():
+                timer.cancel()
+        try:
+            session = await self.ctx.session_mgr.get_session(
+                call.session.sid, include_content=False
+            )
+            if session is None:
+                for task in tasks:
+                    task.status = "failed"
+                logger.error(
+                    "[phone-call] session %s was deleted; call %s tasks could not be handed back",
+                    call.session.sid,
+                    call.id,
+                )
+                return
+            await asyncio.wait_for(
+                self.ctx.publish_notice(
+                    session,
+                    MessageChain(
+                        [
+                            Text(
+                                f"[通话已结束 / Voice call ended | call_id={call.id}]\n"
+                                "The voice call in this session has ended. Continue its "
+                                "unfinished tasks using this session's normal tools and "
+                                "permissions. Report progress, questions and final results "
+                                "directly in this session using normal chat replies, not "
+                                "reply_to_call. Check existing results and messages first; "
+                                "do not restart actions or repeat reports already delivered. "
+                                "This is an internal handoff, not a new user instruction.\n"
+                                "Unfinished tasks:\n"
+                                + json.dumps(
+                                    [
+                                        {
+                                            "request_id": task.id,
+                                            "status": status,
+                                            "task": task.description,
+                                        }
+                                        for task, status in previous
+                                    ],
+                                    ensure_ascii=False,
+                                )
+                            )
+                        ]
+                    ),
+                    extra={ENDED_KEY: call.id},
+                ),
+                10,
+            )
+        except BaseException:
+            for task, status in previous:
+                task.status = status
+            logger.exception("[phone-call] unable to hand back call %s tasks", call.id)
+            raise
 
     async def request(self, call, description):
         if not self.settings.enabled:
@@ -184,10 +253,15 @@ class CallBridge:
         if not isinstance(message, str) or not message.strip() or len(message) > 16000:
             raise ValueError("Reply must contain 1 to 16000 characters")
         async with task.lock:
+            if not self.calls[task.call_id].active:
+                return (
+                    "The call has ended. Continue this task and report its progress, "
+                    "questions or final result directly in this session using normal "
+                    "chat replies, not reply_to_call. Do not restart actions or repeat "
+                    "reports already delivered."
+                )
             key = (status, message)
             if key in task.replies:
-                if key in task.pending_reports:
-                    return await complete_write(self._report_to_session(task, key))
                 return "Result already recorded"
             if task.status in {"needs_input", "completed", "failed"}:
                 raise ValueError("This task already has a final result")
@@ -221,34 +295,7 @@ class CallBridge:
             call.results.append(text)
             call.wake.set()
             return "Result recorded; queued for the call"
-        task.pending_reports.add(key)
-        return await self._report_to_session(task, key)
-
-    async def _report_to_session(self, task, key):
-        _, message = key
-        try:
-            session = await self.ctx.session_mgr.get_session(
-                task.sid, include_content=False
-            )
-            if session is None:
-                raise SessionDeletedError(
-                    f"Selected session {task.sid} was deleted; task {task.id} report could not be sent"
-                )
-            result = await asyncio.wait_for(
-                self.ctx.send_message_chain(session, MessageChain([Text(message)])),
-                30,
-            )
-            if not result.ok:
-                raise RuntimeError(
-                    f"Unable to report task {task.id} to session {task.sid}: {result.err}"
-                )
-        except Exception:
-            logger.exception(
-                "[phone-call] unable to report task %s to session %s", task.id, task.sid
-            )
-            raise
-        task.pending_reports.discard(key)
-        return "Call ended; result reported in its session. Do not repeat it in normal chat."
+        return "The call has ended; result saved. Report it directly in this session using normal chat."
 
 
 class RequestMainAgentTool(BaseTool):
@@ -284,7 +331,7 @@ class ReplyToCallTool(BaseTool):
     name = "reply_to_call"
     description = (
         "Return progress or a final result for a voice-call task scoped to this session. "
-        "After the call ends, replies are sent to this session instead. "
+        "If the call has ended, report directly in this session using normal chat instead. "
         "Use needs_input for a question that requires the caller's answer; "
         "during a call, the voice agent submits a new follow-up task with the answer."
     )
