@@ -67,13 +67,15 @@ Hanging up cancels the call's STT/LLM/TTS worker, while already delegated main-a
 
 This is **automatic turn-taking**, with capture paused during thinking and playback. Full-duplex interruption is not implemented. LLM text and TTS audio are generated per reply, not streamed.
 
+By default, after **30 seconds of uninterrupted microphone listening without caller speech**, the call AI generates one brief, contextual spoken reply. Configure or disable this in **Speak after silence**. Dialing, thinking, playback, microphone mute and disconnects do not count; listening starts a fresh timer when resumed. The default limit is one proactive attempt until the caller submits another utterance or clears the call context. Task results, mute changes and reconnects do not reset the limit; failed attempts count too. With a higher limit, each attempt waits for another full silence interval after playback. Queued speech and task results take priority. These turns use the call persona/context without STT or the main-agent delegation tool. Only the generated assistant reply is archived; the internal timer prompt is not recorded as caller speech.
+
 Unexpected disconnects allow **30 seconds** to reconnect to the same call ID, owner, context and pending results without another summary. Explicit hangup ends the call. Call IDs and task routing are in memory: restarting KiraAI or reloading the plugin ends resumability; already archived history/context remain stored. New dials prune closed call/task routing entries older than 24 hours.
 
 Default bounds include 24,000 history input characters, a 40-second summary request / 55-second preparation deadline, a 100-second voice turn, four model steps with two tools per step, 8 MiB per utterance, 12 retained local turns (older complete turns are pruned above 48,000 content characters), eight pending tasks and 32 total tasks per call. Provider output limits remain controlled by the configured model.
 
 ## Configuration
 
-Settings take effect when the plugin is reloaded. Existing configurations containing only `system_prompt` retain all previous defaults. Empty model selections keep the linked-session/global defaults; an unavailable explicit selection reports an error. Invalid types, non-finite timeouts and out-of-range values are rejected when loading the plugin.
+Settings take effect when the plugin is reloaded. Existing configurations without `silence` enable the new 30-second, one-attempt behavior by default; set `silence.enabled` to `false` to disable it. Other defaults are unchanged. Refresh the call page to load microphone-listening state reporting. Empty model selections keep the linked-session/global defaults; an unavailable explicit selection reports an error. Invalid types, non-finite timeouts and out-of-range values are rejected when loading the plugin.
 
 | Field | Default | Description |
 |-------|---------|-------------|
@@ -84,6 +86,9 @@ Settings take effect when the plugin is reloaded. Existing configurations contai
 | `models.tts` | `null` | Leave empty to use the global default TTS model. Voice and provider parameters follow that model configuration. |
 | `ringback.enabled` | `true` | Load and play dialing audio; disabling does not affect spoken replies. Older configurations without this section keep dialing sound enabled to preserve the existing behavior. |
 | `ringback.audio_path` | `null` | Empty uses bundled audio; accepts an absolute server-local path or a path relative to the plugin directory. Reload the plugin and refresh the call page after changes. |
+| `silence.enabled` | `true` | Enable proactive call replies after silence. Only active microphone listening counts. |
+| `silence.timeout` | `30` | 0.1–3,600 seconds of uninterrupted listening before each proactive attempt. |
+| `silence.max_prompts` | `1` | 1–10 proactive attempts until another caller utterance or a call-context clear. Failed attempts also count. |
 | `history.enabled` | `true` | Disable to skip reading and summarizing history while dialing. Voice-call messages are still saved. |
 | `history.message_limit` | `100` | 1–200 most recent archive records, including notices that are skipped from the summary. |
 | `history.input_chars` | `24000` | 1,000–100,000 characters. Keeps the most recent history within this input budget. |

@@ -231,7 +231,7 @@ function resumeListening() {
   if (!callReady || !callActive || !ws.isConnected() || busy || clearing || player.isPlaying()) return
   if (!micMuted && !recorder.isListening()) recorder.setListening(true)
   setState('listening')
-  ws.sendControl('availability', { available: true })
+  ws.sendControl('availability', { available: true, listening: !micMuted })
 }
 
 async function handleUtterance(blob) {

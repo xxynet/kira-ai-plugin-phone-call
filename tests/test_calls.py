@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from phone_call_under_test import call as call_module
 from phone_call_under_test.bridge import ENDED_KEY, TASK_KEY, ReplyToCallTool
-from phone_call_under_test.config import TaskSettings
+from phone_call_under_test.config import CallSettings, TaskSettings
 from phone_call_under_test.history import complete_write, summarize
 
 from core.agent.tool import ToolSet
@@ -281,7 +281,9 @@ async def test_hangup_hands_unfinished_tasks_back_to_original_session_once(
 
 
 @pytest.mark.parametrize("status", [None, "completed", "failed"])
-async def test_hangup_without_unfinished_tasks_does_not_publish_notice(plugin, call, status):
+async def test_hangup_without_unfinished_tasks_does_not_publish_notice(
+    plugin, call, status
+):
     if status:
         request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
         await plugin.bridge.reply(call.session.sid, request_id, "result", status)
@@ -291,7 +293,9 @@ async def test_hangup_without_unfinished_tasks_does_not_publish_notice(plugin, c
     assert plugin.ctx.publish_notice.await_count == notice_count
 
 
-async def test_disconnect_keeps_task_in_call_until_reconnect_window_expires(plugin, call):
+async def test_disconnect_keeps_task_in_call_until_reconnect_window_expires(
+    plugin, call
+):
     from phone_call_under_test.config import TimeoutSettings
 
     request_id = json.loads(await plugin.bridge.request(call, "task"))["request_id"]
@@ -519,6 +523,170 @@ async def test_results_wait_for_speech_or_playback_to_finish(call, monkeypatch):
     call.wake.set()
     await until(lambda: call._turn.await_count == 1)
     assert call._turn.await_args.args == ("result", "a task result")
+
+
+async def test_silence_over_websocket_generates_only_an_assistant_reply(
+    plugin, monkeypatch
+):
+    plugin.settings = CallSettings(history={"enabled": False}, silence={"timeout": 0.1})
+    stt = AsyncMock()
+    monkeypatch.setattr(call_module, "speech_to_text", stt)
+    monkeypatch.setattr(
+        call_module,
+        "text_to_speech",
+        AsyncMock(return_value=Record("data:audio/mpeg;base64,Zml4dHVyZQ==")),
+    )
+    socket = Socket()
+    socket.control("start", session_id=plugin.test_session.sid)
+    transport = asyncio.create_task(plugin.ws_call(socket))
+    try:
+        await until(lambda: any(f["type"] == "ready" for f in socket.frames))
+        socket.control("availability", available=True, listening=True)
+        await until(lambda: any(f["type"] == "audio" for f in socket.frames))
+        stt.assert_not_awaited()
+        plugin.ctx.publish_notice.assert_not_awaited()
+        plugin.test_model.chat.assert_awaited_once()
+        request = plugin.test_model.chat.await_args.args[0]
+        user_message = next(m for m in request.messages if m.role == "user")
+        assert "Internal silence timer, not caller speech" in user_message.content
+        assert request.tool_set.get("request_main_agent") is None
+        assert "Fixture persona" in request.messages[0].content
+        records = await plugin.ctx.message_history.list_messages(
+            plugin.test_session.sid
+        )
+        assert len(records.messages) == 1
+        session = await plugin.ctx.session_mgr.get_session(plugin.test_session.sid)
+        assert len(session.content) == 1
+        assert session.content[0][0]["role"] == "assistant"
+        assert "Internal silence timer" not in session.content[0][0]["content"]
+        audio = next(f for f in socket.frames if f["type"] == "audio")
+        record = await plugin.ctx.message_history.get_message(audio["id"])
+        assert "A brief spoken reply" in record.chain[0].text
+        assert record.status == "pending"
+        socket.control("playback_done", id=audio["id"], status="ended")
+        await until(lambda: not next(iter(plugin.calls.values())).playbacks)
+        assert (
+            await plugin.ctx.message_history.get_message(audio["id"])
+        ).status == "sent"
+    finally:
+        socket.control("hangup")
+        await asyncio.wait_for(transport, 3)
+
+
+@pytest.mark.parametrize("state", ["disabled", "muted", "speaking", "disconnected"])
+async def test_silence_does_not_trigger_when_not_listening(call, state):
+    call.settings = CallSettings(
+        history={"enabled": False},
+        silence={"timeout": 0.1, "enabled": state != "disabled"},
+    )
+    call._turn = AsyncMock()
+    await call.attach(Socket())
+    await until(lambda: call.ready)
+    call.set_availability(True, listening=True)
+    if state == "muted":
+        call.set_availability(True, listening=False)
+    elif state == "speaking":
+        call.set_availability(False)
+    elif state == "disconnected":
+        call.detach()
+    await asyncio.sleep(0.15)
+    call._turn.assert_not_awaited()
+    assert call.silence_prompts == 0
+
+
+async def test_silence_limit_survives_task_results_and_reconnect_until_caller_speaks(
+    call,
+):
+    call.settings = CallSettings(
+        history={"enabled": False}, silence={"timeout": 0.1, "max_prompts": 2}
+    )
+    call._turn = AsyncMock()
+    await call.attach(Socket())
+    await until(lambda: call.ready)
+    for count in (1, 2):
+        call.set_availability(True, listening=True)
+        await until(lambda: call._turn.await_count == count and not call.busy)
+        assert call._turn.await_args.args == ("silence", None)
+    call.results.append("A task result")
+    call.set_availability(True, listening=True)
+    await until(lambda: call._turn.await_count == 3 and not call.busy)
+    assert call._turn.await_args.args == ("result", "A task result")
+    call.detach()
+    await call.attach(Socket())
+    call.set_availability(True, listening=True)
+    await asyncio.sleep(0.15)
+    assert call._turn.await_count == 3
+    call.submit_audio(b"caller speech", "audio/webm", "speech-after-silence")
+    await until(lambda: call._turn.await_count == 4 and not call.busy)
+    assert call._turn.await_args.args[0] == "audio"
+    call.set_availability(True, listening=True)
+    await until(lambda: call._turn.await_count == 5 and not call.busy)
+    assert call._turn.await_args.args == ("silence", None)
+    assert call.silence_prompts == 1
+
+
+async def test_silence_timer_restarts_after_activity_and_duplicate_availability_keeps_time(
+    call,
+):
+    call.settings = CallSettings(history={"enabled": False}, silence={"timeout": 0.1})
+    call._turn = AsyncMock()
+    await call.attach(Socket())
+    await until(lambda: call.ready)
+    call.set_availability(True, listening=True)
+    started = call.silence_started
+    call.set_availability(True, listening=True)
+    assert call.silence_started == started
+    call.set_availability(False)
+    assert call.silence_started is None
+    await asyncio.sleep(0.15)
+    call._turn.assert_not_awaited()
+    call.set_availability(True, listening=True)
+    assert call.silence_started > started
+    await until(lambda: call._turn.await_count == 1 and not call.busy)
+
+
+async def test_queued_task_results_take_priority_over_an_expired_silence_timer(call):
+    call.settings = CallSettings(history={"enabled": False}, silence={"timeout": 0.1})
+    call._turn = AsyncMock()
+    await call.attach(Socket())
+    await until(lambda: call.ready)
+    call.set_availability(True, listening=True)
+    call.silence_started -= 1
+    call.results.append("Prefer the actual result")
+    await until(lambda: call._turn.await_count == 1 and not call.busy)
+    assert call._turn.await_args.args == ("result", "Prefer the actual result")
+    assert call.silence_prompts == 0
+
+
+async def test_failed_silence_attempt_counts_toward_limit_and_clear_resets_it(call):
+    call.settings = CallSettings(history={"enabled": False}, silence={"timeout": 0.1})
+    call._turn = AsyncMock(side_effect=RuntimeError("voice model unavailable"))
+    socket = Socket()
+    await call.attach(socket)
+    await until(lambda: call.ready)
+    call.set_availability(True, listening=True)
+    await until(lambda: call._turn.await_count == 1 and not call.busy)
+    assert any(f.get("message") == "voice model unavailable" for f in socket.frames)
+    call.set_availability(True, listening=True)
+    await asyncio.sleep(0.15)
+    call._turn.assert_awaited_once()
+    await call.clear()
+    assert call.silence_prompts == 0 and call.silence_started is None
+    call._turn.side_effect = None
+    call.set_availability(True, listening=True)
+    await until(lambda: call._turn.await_count == 2 and not call.busy)
+
+
+async def test_hangup_stops_a_pending_silence_timer(call):
+    call.settings = CallSettings(history={"enabled": False}, silence={"timeout": 0.1})
+    call._turn = AsyncMock()
+    await call.attach(Socket())
+    await until(lambda: call.ready)
+    call.set_availability(True, listening=True)
+    await call.close()
+    await asyncio.sleep(0.15)
+    call._turn.assert_not_awaited()
+    assert call.worker.done()
 
 
 async def test_reconnect_keeps_call_identity_summary_and_context(call, monkeypatch):

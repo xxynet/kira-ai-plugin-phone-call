@@ -73,6 +73,14 @@ def test_schema_builds_with_matching_runtime_defaults_and_bilingual_fields():
         {"ringback": {"enabled": "false"}},
         {"ringback": {"audio_path": 123}},
         {"ringback": {"audio_path": "invalid\x00.mp3"}},
+        {"silence": {"enabled": "false"}},
+        {"silence": {"timeout": 0}},
+        {"silence": {"timeout": float("nan")}},
+        {"silence": {"timeout": float("inf")}},
+        {"silence": {"timeout": True}},
+        {"silence": {"max_prompts": 0}},
+        {"silence": {"max_prompts": 11}},
+        {"silence": {"max_prompts": True}},
     ],
 )
 def test_invalid_settings_are_rejected(values):

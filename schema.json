@@ -115,6 +115,56 @@
             }
         }
     },
+    "silence": {
+        "type": "section",
+        "name": "Speak after silence",
+        "hint": "Let the call AI gently continue the conversation after the caller stays quiet. Timed only while the microphone is listening; proactive turns cannot delegate new tasks.",
+        "locales": {
+            "zh": {
+                "name": "静默主动说话",
+                "hint": "用户长时间未说话时，让通话 AI 自然接话。仅在麦克风聆听期间计时；主动说话的轮次不会委托新任务。"
+            }
+        },
+        "collapsed": false,
+        "fields": {
+            "enabled": {
+                "type": "switch",
+                "default": true,
+                "name": "Enable speaking after silence",
+                "hint": "Enabled by default, including when this section is absent from an existing configuration. Disable to speak only in response to caller speech or task results.",
+                "locales": {
+                    "zh": {
+                        "name": "启用静默主动说话",
+                        "hint": "默认开启，旧配置缺少此节时也会开启。关闭后只响应用户语音或任务结果。"
+                    }
+                }
+            },
+            "timeout": {
+                "type": "float",
+                "default": 30,
+                "name": "Silence duration (seconds)",
+                "hint": "0.1–3,600 seconds of uninterrupted listening before a proactive reply. Starts again after speech, playback, unmuting or reconnecting; dialing, thinking, playback and microphone mute do not count.",
+                "locales": {
+                    "zh": {
+                        "name": "静默时长（秒）",
+                        "hint": "连续聆听 0.1–3,600 秒后主动接话。在用户说话、播放、取消静音或重连后重新计时；拨号、思考、播放和麦克风静音期间不计时。"
+                    }
+                }
+            },
+            "max_prompts": {
+                "type": "integer",
+                "default": 1,
+                "name": "Maximum consecutive proactive replies",
+                "hint": "1–10 proactive attempts until the caller speaks again or clears the call context. Task results, mute changes and reconnects do not reset this limit; failed attempts also count.",
+                "locales": {
+                    "zh": {
+                        "name": "连续主动说话上限",
+                        "hint": "用户再次开口或清除通话上下文前，最多主动尝试 1–10 次。任务结果、切换静音和重连不重置上限；失败也计入次数。"
+                    }
+                }
+            }
+        }
+    },
     "history": {
         "type": "section",
         "name": "Recent-message summary",

@@ -121,6 +121,7 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
     assert.equal(ringing, false)
     assert.equal(element('status-text').textContent, 'listening')
     assert.equal(listening, true)
+    assert.deepEqual(controls.at(-1), {type:'availability', available:true, listening:true})
     await t.test('captions replace the contact area and preserve received text when toggled', () => {
       element('btn-captions').handlers.click()
       assert.equal(element('.contact').hidden, true)
@@ -142,13 +143,14 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
       element('btn-mute').handlers.click()
       assert.equal(captureMuted, true)
       assert.equal(listening, false)
-      assert.deepEqual(controls.at(-1), {type:'availability', available:true})
+      assert.deepEqual(controls.at(-1), {type:'availability', available:true, listening:false})
       const count = controls.length
       await onUtterance(new Blob(['discarded voice'], {type:'audio/mp4'}))
       assert.equal(controls.length, count)
       element('btn-mute').handlers.click()
       assert.equal(captureMuted, false)
       assert.equal(listening, true)
+      assert.deepEqual(controls.at(-1), {type:'availability', available:true, listening:true})
     })
     await t.test('muting does not release availability while processing or playing a reply', () => {
       onMessage({type:'status', state:'thinking'})
