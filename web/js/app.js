@@ -2,6 +2,7 @@
 import * as ws from './ws.js'
 import * as recorder from './recorder.js'
 import * as player from './player.js'
+import * as ringback from './ringback.js'
 import { setLocale, t } from './i18n.js'
 import { loadPersona, loadPersonaAvatar } from './persona.js'
 import { loadSessions } from './sessions.js'
@@ -24,6 +25,7 @@ let avatarUrl = null
 let personaRequest = 0
 let personaController = null
 let avatarController = null
+let ringbackController = null
 let errorKey = null
 let callId = null
 let callReady = false
@@ -47,6 +49,22 @@ async function refreshSessions() {
     clearTimeout(timer)
     sessionsLoading = false
     render()
+  }
+}
+
+async function loadRingback() {
+  const controller = new AbortController()
+  ringbackController = controller
+  const timer = setTimeout(() => controller.abort(new DOMException('Loading dialing audio timed out', 'TimeoutError')), 10000)
+  try {
+    await ringback.load(controller.signal)
+  } catch (error) {
+    if (ringbackController !== controller) return
+    console.error('[ringback] unable to load dialing audio:', error)
+    showError('', 'ringbackError')
+  } finally {
+    clearTimeout(timer)
+    if (ringbackController === controller) ringbackController = null
   }
 }
 
@@ -82,6 +100,8 @@ function render() {
 
 function setState(value) {
   state = value
+  if (callActive && state === 'connecting') ringback.start()
+  else ringback.stop()
   render()
 }
 
@@ -251,6 +271,7 @@ function handleMessage(data) {
       callId = data.call_id
       break
     case 'ready':
+      ringback.stop()
       callReady = true
       busy = data.busy === true
       if (startedAt === null) {
@@ -413,6 +434,7 @@ async function init() {
   $('btn-speaker').addEventListener('click', () => {
     speakerEnabled = !speakerEnabled
     player.setMuted(!speakerEnabled)
+    ringback.setMuted(!speakerEnabled)
     render()
   })
   $('btn-captions').addEventListener('click', () => showCaptions($('caption-panel').hidden))
@@ -436,12 +458,15 @@ async function init() {
   })
   window.addEventListener('pagehide', () => {
     endCall()
+    ringbackController?.abort()
+    ringbackController = null
+    ringback.dispose()
     ++personaRequest
     personaController?.abort()
     avatarController?.abort()
     if (avatarUrl) URL.revokeObjectURL(avatarUrl)
   })
-  await Promise.all([refreshPersona(), refreshSessions()])
+  await Promise.all([refreshPersona(), refreshSessions(), loadRingback()])
   $('btn-call').disabled = false
 }
 

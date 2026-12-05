@@ -33,6 +33,20 @@ class ModelSettings(SettingsGroup):
         return reference
 
 
+class RingbackSettings(SettingsGroup):
+    enabled: StrictBool = True
+    audio_path: str | None = None
+
+    @field_validator("audio_path")
+    @classmethod
+    def check_audio_path(cls, value):
+        if value is None or not value.strip():
+            return None
+        if "\x00" in value:
+            raise ValueError("Ringback audio path must not contain null bytes")
+        return value.strip()
+
+
 class HistorySettings(SettingsGroup):
     enabled: StrictBool = True
     message_limit: StrictInt = Field(default=100, ge=1, le=200)
@@ -80,6 +94,7 @@ class TimeoutSettings(SettingsGroup):
 class CallSettings(SettingsGroup):
     system_prompt: str | None = None
     models: ModelSettings = Field(default_factory=ModelSettings)
+    ringback: RingbackSettings = Field(default_factory=RingbackSettings)
     history: HistorySettings = Field(default_factory=HistorySettings)
     conversation: ConversationSettings = Field(default_factory=ConversationSettings)
     tasks: TaskSettings = Field(default_factory=TaskSettings)

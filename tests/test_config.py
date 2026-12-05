@@ -7,7 +7,10 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from phone_call_under_test import call as call_module
+from phone_call_under_test import main as main_module
 from phone_call_under_test.call import CallSession
 from phone_call_under_test.config import CallSettings
 from phone_call_under_test.history import summarize
@@ -67,11 +70,81 @@ def test_schema_builds_with_matching_runtime_defaults_and_bilingual_fields():
         {"timeouts": {"summary": float("inf")}},
         {"timeouts": {"tts": True}},
         {"models": {"llm": "missing-provider"}},
+        {"ringback": {"enabled": "false"}},
+        {"ringback": {"audio_path": 123}},
+        {"ringback": {"audio_path": "invalid\x00.mp3"}},
     ],
 )
 def test_invalid_settings_are_rejected(values):
     with pytest.raises(ValidationError):
         CallSettings.model_validate(values)
+
+
+async def test_ringback_defaults_serve_the_bundled_audio(plugin):
+    assert plugin.settings.ringback.enabled
+    assert plugin.settings.ringback.audio_path is None
+    app = FastAPI()
+    app.get("/ringback")(plugin.ringback_audio)
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="http://test"
+    ) as client:
+        response = await client.get("/ringback")
+    bundled = Path(__file__).parents[1] / "web/audio/aigei-ringback-only.mp3"
+    assert response.status_code == 200
+    assert response.content == bundled.read_bytes()
+    assert response.headers["content-type"] == "audio/mpeg"
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("relative", [False, True])
+async def test_custom_ringback_paths_serve_the_configured_server_file(
+    plugin, tmp_path, monkeypatch, relative
+):
+    plugin_root = tmp_path / "plugin"
+    plugin_root.mkdir()
+    custom = tmp_path / "custom 拨号音.mp3"
+    custom.write_bytes(b"configured audio")
+    monkeypatch.setattr(main_module, "__file__", str(plugin_root / "main.py"))
+    configure(
+        plugin,
+        {
+            "ringback": {
+                "audio_path": "../custom 拨号音.mp3" if relative else str(custom)
+            }
+        },
+    )
+    app = FastAPI()
+    app.get("/ringback")(plugin.ringback_audio)
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="http://test"
+    ) as client:
+        response = await client.get("/ringback", params={"path": "other-file.mp3"})
+    assert response.status_code == 200
+    assert response.content == b"configured audio"
+
+
+async def test_disabled_ringback_skips_invalid_paths_and_missing_audio_reports_errors(
+    plugin, tmp_path
+):
+    missing = tmp_path / "missing.mp3"
+    app = FastAPI()
+    app.get("/ringback")(plugin.ringback_audio)
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="http://test"
+    ) as client:
+        configure(plugin, {"ringback": {"enabled": False, "audio_path": str(missing)}})
+        response = await client.get("/ringback")
+        assert response.status_code == 204
+        assert not response.content
+        configure(plugin, {"ringback": {"audio_path": str(missing)}})
+        response = await client.get("/ringback")
+        assert response.status_code == 404
+        assert str(missing) in response.json()["detail"]
+        configure(plugin, {"ringback": {"audio_path": str(tmp_path)}})
+        response = await client.get("/ringback")
+        assert response.status_code == 404
+        assert "not a regular file" in response.json()["detail"]
+    assert CallSettings(ringback={"audio_path": "  "}).ringback.audio_path is None
 
 
 async def test_model_selection_keeps_defaults_and_preserves_explicit_model_errors(
