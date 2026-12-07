@@ -291,11 +291,11 @@
                 "type": "integer",
                 "default": 2,
                 "name": "Tool calls per step",
-                "hint": "1–8 calls per model step. The call exposes only the scoped delegation tool when enabled.",
+                "hint": "1–8 calls per model step. The call exposes end_call and, when enabled, the scoped delegation tool.",
                 "locales": {
                     "zh": {
                         "name": "每步工具调用上限",
-                        "hint": "每个模型步骤最多 1–8 次工具调用；开启任务交接时仅提供绑定会话的委托工具。"
+                        "hint": "每个模型步骤最多 1–8 次工具调用；通话提供 end_call 挂断工具，开启任务交接时还提供绑定会话的委托工具。"
                     }
                 }
             }

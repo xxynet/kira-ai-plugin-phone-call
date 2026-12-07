@@ -508,6 +508,160 @@ async def test_dialing_waits_for_summary_and_hangup_cancels_preparation(
     assert not call.active and call.worker.done()
 
 
+@pytest.mark.parametrize(
+    ("kind", "tasks_enabled"),
+    [("audio", True), ("audio", False), ("result", True), ("silence", True)],
+)
+async def test_ai_end_call_stops_the_real_tool_loop_and_hands_back_tasks(
+    plugin, call, monkeypatch, kind, tasks_enabled
+):
+    call.settings = CallSettings(
+        history={"enabled": False},
+        tasks={"enabled": tasks_enabled},
+        silence={"timeout": 0.1},
+    )
+    monkeypatch.setattr(
+        call_module, "speech_to_text", AsyncMock(return_value="Goodbye, hang up now")
+    )
+    tts = AsyncMock()
+    monkeypatch.setattr(call_module, "text_to_speech", tts)
+    request_id = None
+    if tasks_enabled:
+        request_id = json.loads(await plugin.bridge.request(call, "finish my report"))[
+            "request_id"
+        ]
+    plugin.test_model.chat.return_value = LLMResponse(
+        "",
+        tool_calls=[
+            {"id": "end", "function": {"name": "end_call", "arguments": "{}"}},
+            {
+                "id": "must-not-run",
+                "function": {
+                    "name": "request_main_agent",
+                    "arguments": json.dumps({"task": "must not execute after hangup"}),
+                },
+            },
+        ],
+    )
+    socket = Socket()
+    await call.attach(socket)
+    await until(lambda: call.ready)
+    if kind == "audio":
+        call.submit_audio(b"goodbye", "audio/webm", "goodbye")
+    elif kind == "result":
+        call.results.append("All requested work is done; the caller said goodbye.")
+        call.set_availability(True)
+    else:
+        call.set_availability(True, listening=True)
+    await asyncio.wait_for(call.worker, 3)
+
+    assert call.end_requested and not call.active and not call.listening
+    assert call.closed_at > 0 and call.disconnect_timer is None
+    assert socket.frames[-1] == {"type": "ended"}
+    assert not any(frame["type"] in {"audio", "error"} for frame in socket.frames)
+    socket.close.assert_awaited_once_with(code=1000)
+    plugin.test_model.chat.assert_awaited_once()
+    request = plugin.test_model.chat.await_args.args[0]
+    assert request.tool_set.get("end_call") is not None
+    assert bool(request.tool_set.get("request_main_agent")) == (
+        tasks_enabled and kind != "silence"
+    )
+    tts.assert_not_awaited()
+    assert len(plugin.bridge.tasks) == int(tasks_enabled)
+    if request_id:
+        assert plugin.bridge.tasks[request_id].status == "handed_off"
+        assert request_id not in plugin.bridge.timeouts
+        assert plugin.ctx.publish_notice.await_count == 2
+        await call.close()
+        assert plugin.ctx.publish_notice.await_count == 2
+    else:
+        plugin.ctx.publish_notice.assert_not_awaited()
+    records = await call.ctx.message_history.list_messages(call.session.sid)
+    assert len(records.messages) == int(kind == "audio")
+
+
+@pytest.mark.parametrize("failure", ["disconnect", "send", "close"])
+async def test_ai_end_call_cleans_up_when_the_browser_disconnects_or_socket_fails(
+    plugin, call, failure
+):
+    call.settings = CallSettings(history={"enabled": False})
+    request_id = json.loads(await plugin.bridge.request(call, "finish my report"))[
+        "request_id"
+    ]
+    socket = Socket()
+
+    async def end_call(_request):
+        if failure == "disconnect":
+            call.detach()
+        elif failure == "send":
+            socket.send_json = AsyncMock(side_effect=OSError("connection lost"))
+        else:
+            socket.close.side_effect = OSError("connection lost")
+        return LLMResponse(
+            "",
+            tool_calls=[
+                {"id": "end", "function": {"name": "end_call", "arguments": "{}"}}
+            ],
+        )
+
+    plugin.test_model.chat.side_effect = end_call
+    await call.attach(socket)
+    await until(lambda: call.ready)
+    call.results.append("The caller asked to hang up after this update.")
+    call.set_availability(True)
+    await asyncio.wait_for(call.worker, 3)
+    assert not call.active and call.disconnect_timer is None
+    assert plugin.bridge.tasks[request_id].status == "handed_off"
+    assert request_id not in plugin.bridge.timeouts
+    assert plugin.ctx.publish_notice.await_count == 2
+    resumed = Socket()
+    resumed.control("start", call_id=call.id)
+    await plugin.ws_call(resumed)
+    assert resumed.frames[-1]["fatal"] is True
+    assert "cannot be resumed" in resumed.frames[-1]["message"]
+
+
+async def test_ai_end_call_over_websocket_finishes_unconfirmed_playback(
+    plugin, monkeypatch
+):
+    plugin.settings = CallSettings(history={"enabled": False})
+    monkeypatch.setattr(
+        call_module, "speech_to_text", AsyncMock(return_value="Please hang up")
+    )
+    tts = AsyncMock()
+    monkeypatch.setattr(call_module, "text_to_speech", tts)
+    plugin.test_model.chat.return_value = LLMResponse(
+        "",
+        tool_calls=[
+            {"id": "end", "function": {"name": "end_call", "arguments": "{}"}}
+        ],
+    )
+    socket = Socket()
+    socket.close.side_effect = lambda **_: socket.inbox.put_nowait(
+        {"type": "websocket.disconnect", "code": 1000}
+    )
+    socket.control("start", session_id=plugin.test_session.sid)
+    transport = asyncio.create_task(plugin.ws_call(socket))
+    try:
+        await until(lambda: any(f["type"] == "ready" for f in socket.frames))
+        call = next(iter(plugin.calls.values()))
+        record_id = await call.history.write("assistant", "An unconfirmed earlier reply")
+        call.playbacks.add(record_id)
+        socket.inbox.put_nowait({"type": "websocket.receive", "bytes": b"goodbye"})
+        socket.control("audio_end", mime="audio/webm", utterance_id="goodbye")
+        await asyncio.wait_for(transport, 3)
+        await asyncio.wait_for(call.worker, 3)
+        assert not call.active and call.ws is None and not call.playbacks
+        assert call.disconnect_timer is None
+        assert socket.frames[-1] == {"type": "ended"}
+        record = await call.ctx.message_history.get_message(record_id)
+        assert record.status == "unknown"
+        tts.assert_not_awaited()
+    finally:
+        transport.cancel()
+        await asyncio.gather(transport, return_exceptions=True)
+
+
 async def test_results_wait_for_speech_or_playback_to_finish(call, monkeypatch):
     monkeypatch.setattr(
         call_module, "summarize", AsyncMock(return_value="recent facts")
@@ -605,7 +759,9 @@ async def test_silence_limit_survives_task_results_and_reconnect_until_caller_sp
     await until(lambda: call.ready)
     for count in (1, 2):
         call.set_availability(True, listening=True)
-        await until(lambda: call._turn.await_count == count and not call.busy)
+        await until(
+            lambda count=count: call._turn.await_count == count and not call.busy
+        )
         assert call._turn.await_args.args == ("silence", None)
     call.results.append("A task result")
     call.set_availability(True, listening=True)
