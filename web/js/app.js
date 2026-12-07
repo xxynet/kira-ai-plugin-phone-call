@@ -301,6 +301,9 @@ function handleMessage(data) {
         player.enqueue(data.data, data.mime, data.id)
       }
       break
+    case 'ended':
+      void endCall(false)
+      break
     case 'error':
       if (data.message) showError(data.message)
       else showError('', 'callError')
@@ -370,7 +373,7 @@ async function startCall() {
   }
 }
 
-async function endCall() {
+async function endCall(notifyServer = true) {
   if (!callActive || ending) return
   ending = true
   callActive = false
@@ -378,7 +381,7 @@ async function endCall() {
   ++personaRequest
   personaController?.abort()
   avatarController?.abort()
-  ws.sendControl('hangup')
+  if (notifyServer) ws.sendControl('hangup')
   ws.disconnect()
   callReady = false
   player.stopAll()

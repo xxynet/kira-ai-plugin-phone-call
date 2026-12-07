@@ -42,7 +42,15 @@ The selected session's normal context retention rules still apply. Calls do not 
 
 ## Doing work during a call
 
-By default, the call LLM has one scoped tool:
+The call LLM always has a tool scoped to the current call:
+
+```text
+end_call() -> "Call ended. Do not call more tools or generate a spoken reply."
+```
+
+The AI can hang up when the caller asks or the conversation has naturally ended. Hangup is immediate: no further model steps, tools or spoken reply run in that turn. The browser shows **Call ended**, stops playback, releases the microphone and stops reconnecting. Brief silence alone is not a reason to hang up. This tool remains available when main-agent delegation is disabled and during silence-triggered turns. Refresh the call page after updating to load the call-ended event handler.
+
+By default, the call LLM also has a tool scoped to the selected session:
 
 ```text
 request_main_agent(task) -> {request_id, status: "accepted"}
@@ -61,7 +69,7 @@ Results are archived and appended to the original session before they are queued
 
 Task IDs are scoped to the selected session and the tool's allowed task snapshot. Duplicate pending requests and identical results are deduplicated. While the call is active, normal XML chat messages produced in a call-only task turn are suppressed; explicit tool and root-tag actions retain their normal handling. A mixed turn with ordinary platform messages keeps normal platform replies. Task instructions are appended to the existing `chat_env` block and follow its position setting; with `latest_user`, task changes do not modify the system text.
 
-Hanging up cancels the call's STT/LLM/TTS worker, while already delegated main-agent work continues. If tasks or caller questions remain unfinished, the plugin uses `publish_notice` once to tell the original session that the call has ended, list the outstanding tasks and ask its main agent to continue and report progress, questions and results using normal chat replies. The plugin does not send results on the agent's behalf. Those tasks no longer receive `reply_to_call`, and their normal chat replies are no longer suppressed. An agent already running with the old tool receives instructions to report through normal chat if it calls that tool after hangup. Tasks never enter a new call; the main agent should check existing results to avoid repeating actions or reports. Handing tasks back cancels their call-result timers. The default ten-minute deadline applies only while tasks remain tracked by the call; it reports unconfirmed completion, not proof that an action failed or stopped, and does not automatically repeat actions.
+Hanging up stops the call's STT/LLM/TTS worker, while already delegated main-agent work continues. If tasks or caller questions remain unfinished, the plugin uses `publish_notice` once to tell the original session that the call has ended, list the outstanding tasks and ask its main agent to continue and report progress, questions and results using normal chat replies. The plugin does not send results on the agent's behalf. Those tasks no longer receive `reply_to_call`, and their normal chat replies are no longer suppressed. An agent already running with the old tool receives instructions to report through normal chat if it calls that tool after hangup. Tasks never enter a new call; the main agent should check existing results to avoid repeating actions or reports. Handing tasks back cancels their call-result timers. The default ten-minute deadline applies only while tasks remain tracked by the call; it reports unconfirmed completion, not proof that an action failed or stopped, and does not automatically repeat actions.
 
 ## Connection and execution limits
 
@@ -97,7 +105,7 @@ Settings take effect when the plugin is reloaded. Existing configurations withou
 | `conversation.max_turns` | `12` | 1–100 complete local turns; older turns are evicted. Session archives remain stored. |
 | `conversation.context_chars` | `48000` | 1,000–200,000 characters. Before each reply, evict complete old turns until previous-turn content fits; excludes the system prompt and current input. |
 | `conversation.max_steps` | `4` | 1–12 model steps per voice turn, including the final spoken reply. One step leaves no tool step before the final reply. |
-| `conversation.tools_per_step` | `2` | 1–8 calls per model step. The call exposes only the scoped delegation tool when enabled. |
+| `conversation.tools_per_step` | `2` | 1–8 calls per model step. The call exposes end_call and, when enabled, the scoped delegation tool. |
 | `tasks.enabled` | `true` | Expose request_main_agent to the call LLM. Disabling removes that tool and rejects direct delegation. |
 | `tasks.timeout` | `600` | 0.1–3,600 seconds after handoff. Timeout reports unconfirmed completion; it does not cancel or repeat main-agent actions. |
 | `tasks.max_pending` | `8` | 1–32 pending/progress tasks per call and per linked session; must not exceed the total-task limit. |
