@@ -433,7 +433,7 @@ class CallSession:
         executor = self.ctx.create_agent_executor(
             [self.settings.get_model(self.ctx, "llm", session=self.session)],
             context=context,
-            request=LLMRequest(tool_set=tools),
+            request=LLMRequest(tool_set=tools, tool_choice="auto"),
             config=AgentExecutionConfig(
                 max_steps=self.settings.conversation.max_steps,
                 tool_config=ToolExecutionConfig(

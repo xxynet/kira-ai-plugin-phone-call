@@ -510,7 +510,14 @@ async def test_dialing_waits_for_summary_and_hangup_cancels_preparation(
 
 @pytest.mark.parametrize(
     ("kind", "tasks_enabled"),
-    [("audio", True), ("audio", False), ("result", True), ("silence", True)],
+    [
+        ("audio", True),
+        ("audio", False),
+        ("result", True),
+        ("result", False),
+        ("silence", True),
+        ("silence", False),
+    ],
 )
 async def test_ai_end_call_stops_the_real_tool_loop_and_hands_back_tasks(
     plugin, call, monkeypatch, kind, tasks_enabled
@@ -562,6 +569,8 @@ async def test_ai_end_call_stops_the_real_tool_loop_and_hands_back_tasks(
     socket.close.assert_awaited_once_with(code=1000)
     plugin.test_model.chat.assert_awaited_once()
     request = plugin.test_model.chat.await_args.args[0]
+    assert request.tool_choice == "auto"
+    assert any(tool["function"]["name"] == "end_call" for tool in request.tools)
     assert request.tool_set.get("end_call") is not None
     assert bool(request.tool_set.get("request_main_agent")) == (
         tasks_enabled and kind != "silence"
