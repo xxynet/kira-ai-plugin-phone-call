@@ -12,7 +12,19 @@ export function onStateChange(start, end, acknowledge) {
   onClipEnd = acknowledge
 }
 
+// After a reconnect the next clip or reply boundary may arrive without clip_end.
+// Only the newest clip can still be receiving bytes.
+function discardIncompleteClip() {
+  const clip = incoming?.clip
+  if (!clip || clip.ended || clip.closed) return
+  clip.stop()
+  if (current === clip) current = null
+  else incoming.clips.pop()
+  if (incoming.status !== 'error') incoming.status = 'stopped'
+}
+
 export function begin(format) {
+  discardIncompleteClip()
   if (!incoming) {
     incoming = {clips: [], status: 'ended', complete: false}
     replies.push(incoming)
@@ -33,6 +45,7 @@ export function endClip() {
 
 export function endReply(id) {
   if (!incoming) return
+  discardIncompleteClip()
   incoming.id = id
   incoming.complete = true
   incoming = null

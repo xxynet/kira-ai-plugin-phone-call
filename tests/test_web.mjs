@@ -351,6 +351,42 @@ test('playback acknowledges completed, muted, failed and stopped clips separatel
   assert.deepEqual(acknowledgements, [['one','ended'], ['two','muted'], ['three','error'], ['four','stopped']])
 })
 
+test('a lost clip_end cannot block subsequent clips or reply acknowledgements', async () => {
+  const clips = []
+  globalThis.Audio = class {
+    constructor() { clips.push(this) }
+    async play() {}
+    pause() {}
+  }
+  const player = await fresh('player')
+  const acks = []
+  player.onStateChange(() => {}, () => {}, (...args) => acks.push(args))
+  const partial = () => {
+    player.begin('mp3')
+    player.write(new Uint8Array([1, 2]))
+  }
+  partial()
+  // Reconnect directly at the reply boundary.
+  player.endReply('first')
+  assert.equal(player.isPlaying(), false)
+  assert.deepEqual(acks, [['first', 'stopped']])
+
+  partial()
+  player.endClip()
+  partial()
+  // The lost boundary belongs to a queued clip, while the first is playing.
+  partial()
+  player.endClip()
+  player.endReply('second')
+  assert.equal(acks.length, 1)
+  clips[0].onended()
+  clips[1].onended()
+  assert.equal(player.isPlaying(), false)
+  enqueue(player, 'next', 'third')
+  clips[2].onended()
+  assert.deepEqual(acks, [['first', 'stopped'], ['second', 'stopped'], ['third', 'ended']])
+})
+
 test('split PCM headers and samples stream early with one acknowledgement per reply', async t => {
   const nodes = []
   class Context {
@@ -373,6 +409,7 @@ test('split PCM headers and samples stream early with one acknowledgement per re
   player.onStateChange(() => {}, () => {}, (...args) => acks.push(args))
   const wav = Buffer.alloc(44 + 4800)
   wav.write('RIFF')
+  wav.writeUInt32LE(wav.length - 8, 4)
   wav.write('WAVEfmt ', 8)
   wav.writeUInt32LE(16, 16)
   wav.writeUInt16LE(1, 20)
@@ -380,6 +417,7 @@ test('split PCM headers and samples stream early with one acknowledgement per re
   wav.writeUInt32LE(24000, 24)
   wav.writeUInt16LE(16, 34)
   wav.write('data', 36)
+  wav.writeUInt32LE(wav.length - 44, 40)
   player.begin(null)
   player.write(wav.subarray(0, 17))
   player.write(wav.subarray(17, 2445))
@@ -397,6 +435,33 @@ test('split PCM headers and samples stream early with one acknowledgement per re
   player.setMuted(true)
   nodes[2].node.onended()
   assert.deepEqual(acks, [['record','muted']])
+  player.setMuted(false)
+
+  const tail = Buffer.from('JUNK\x04\x00\x00\x00testLIST\x04\x00\x00\x00INFO', 'latin1')
+  const tagged = Buffer.concat([wav, tail])
+  tagged.writeUInt32LE(tagged.length - 8, 4)
+  for (const split of [tagged.length, wav.length + 3]) {
+    const before = nodes.length
+    player.begin('wav')
+    player.write(tagged.subarray(0, split))
+    if (split < tagged.length) player.write(tagged.subarray(split))
+    player.endClip()
+    player.endReply(String(split))
+    assert.equal(nodes.length, before + 1)
+    assert.equal(nodes.at(-1).node.buffer.duration, 0.1)
+    nodes.at(-1).node.onended()
+    assert.deepEqual(acks.at(-1), [String(split), 'ended'])
+  }
+
+  for (const size of [0, 0xffffffff]) {
+    wav.writeUInt32LE(size, 40)
+    player.begin('wav')
+    player.write(wav)
+    player.endClip()
+    player.endReply(String(size))
+    nodes.at(-1).node.onended()
+    assert.deepEqual(acks.at(-1), [String(size), 'ended'])
+  }
   assert.equal(player.isPlaying(), false)
 })
 

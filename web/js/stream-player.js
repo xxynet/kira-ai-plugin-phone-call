@@ -20,7 +20,12 @@ function inspect(bytes, format) {
     let info
     for (let i = 12; i + 8 <= bytes.length;) {
       const size = view.getUint32(i + 4, true)
-      if (tag(bytes, i) === 'data') return info ? {...info, offset: i + 8} : {mime:'audio/wav'}
+      if (tag(bytes, i) === 'data') {
+        if (!info) return {mime:'audio/wav'}
+        // Streaming encoders may leave the length unset until the stream closes.
+        const length = size === 0 || size === 0xffffffff ? Infinity : size
+        return {...info, offset: i + 8, length}
+      }
       if (tag(bytes, i) === 'fmt ' && size >= 16 && i + 24 <= bytes.length) {
         const channels = view.getUint16(i + 10, true)
         if (view.getUint16(i + 8, true) === 1 && view.getUint16(i + 22, true) === 16 &&
@@ -65,7 +70,8 @@ export class StreamClip {
 
   write(bytes) {
     if (this.closed) return
-    this.parts.push(bytes)
+    if (this.ctx) this.appendPCM(bytes)
+    else this.parts.push(bytes)
     this.pump()
   }
 
@@ -104,7 +110,9 @@ export class StreamClip {
         if (!this.info && !this.ended) return
         this.info ??= {mime:''}
         if (this.info.channels && globalThis.AudioContext) {
-          this.parts = [bytes.subarray(this.info.offset)]
+          this.parts = []
+          this.remaining = this.info.length ?? Infinity
+          this.appendPCM(bytes.subarray(this.info.offset))
           this.ctx = new AudioContext()
           this.gain = this.ctx.createGain()
           this.gain.connect(this.ctx.destination)
@@ -143,6 +151,12 @@ export class StreamClip {
     this.audio.onended = () => this.finish()
     this.audio.onerror = err => this.finish(err)
     this.audio.play().catch(err => this.finish(err))
+  }
+
+  appendPCM(bytes) {
+    const samples = bytes.subarray(0, this.remaining)
+    this.remaining -= samples.length
+    if (samples.length) this.parts.push(samples)
   }
 
   schedule() {
