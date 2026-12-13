@@ -133,7 +133,11 @@ function clearError() {
   $('call-error').textContent = ''
 }
 
+let draft = null
+let pendingAck = null
+
 function clearTranscript() {
+  draft = null
   $('transcript').replaceChildren()
   $('caption-empty').hidden = false
 }
@@ -158,6 +162,7 @@ function appendMessage(role, text) {
   $('transcript').appendChild(message)
   $('caption-empty').hidden = true
   $('transcript').scrollTop = $('transcript').scrollHeight
+  return content
 }
 
 async function refreshAvatar(persona, request) {
@@ -261,7 +266,11 @@ player.onStateChange(
     setState('speaking')
   },
   () => { if (callActive) resumeListening() },
-  (id, status) => { if (id && callActive) ws.sendControl('playback_done', { id, status }) },
+  (id, status) => {
+    if (!id || !callActive) return
+    if (callReady && ws.isConnected()) ws.sendControl('playback_done', { id, status })
+    else pendingAck = { id, status }
+  },
 )
 
 function handleMessage(data) {
@@ -273,12 +282,15 @@ function handleMessage(data) {
     case 'ready':
       ringback.stop()
       callReady = true
+      if (pendingAck) ws.sendControl('playback_done', pendingAck)
+      pendingAck = null
       busy = data.busy === true
       if (startedAt === null) {
         startedAt = performance.now()
         durationTimer = setInterval(updateDuration, 1000)
       }
-      if (busy) setState('thinking')
+      if (player.isPlaying()) setState('speaking')
+      else if (busy) setState('thinking')
       else resumeListening()
       break
     case 'status':
@@ -292,14 +304,35 @@ function handleMessage(data) {
         render()
       }
       break
-    case 'transcript':
-      if (data.role && data.text) appendMessage(data.role, data.text)
+    case 'caption':
+      draft ??= appendMessage('assistant', '')
+      draft.textContent += data.delta
+      $('transcript').scrollTop = $('transcript').scrollHeight
       break
-    case 'audio':
-      if (data.data && data.mime) {
-        pauseListening()
-        player.enqueue(data.data, data.mime, data.id)
-      }
+    case 'transcript':
+      if (draft && data.role === 'assistant') {
+        draft.textContent = data.text
+        draft = null
+      } else if (data.role && data.text) appendMessage(data.role, data.text)
+      break
+    case 'discard':
+      draft?.parentElement?.remove()
+      draft = null
+      $('caption-empty').hidden = $('transcript').children.length > 0
+      player.stopAll()
+      if (busy) setState('thinking')
+      break
+    case 'clip':
+      player.begin(data.format)
+      break
+    case 'chunk':
+      player.write(data.bytes)
+      break
+    case 'clip_end':
+      player.endClip()
+      break
+    case 'reply_end':
+      player.endReply(data.id)
       break
     case 'ended':
       void endCall(false)
@@ -361,7 +394,7 @@ async function startCall() {
           ws.sendControl('start', callId ? { call_id: callId } : { session_id: boundSession })
         } else {
           callReady = false
-          player.stopAll()
+          // The same call resumes with the next bytes of the current clip.
           pauseListening()
           setState('connecting')
         }
@@ -383,6 +416,7 @@ async function endCall(notifyServer = true) {
   avatarController?.abort()
   if (notifyServer) ws.sendControl('hangup')
   ws.disconnect()
+  pendingAck = null
   callReady = false
   player.stopAll()
   updateDuration()

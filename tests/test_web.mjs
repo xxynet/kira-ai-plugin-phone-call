@@ -12,6 +12,13 @@ async function moduleUrl(name) {
   }
   return 'data:text/javascript;base64,' + Buffer.from(source + '\n// ' + serial++).toString('base64')
 }
+function enqueue(player, text, id) {
+  player.begin('mp3')
+  player.write(new TextEncoder().encode(text))
+  player.endClip()
+  player.endReply(id)
+}
+
 async function fresh(name) {
   return import(await moduleUrl(name))
 }
@@ -101,8 +108,8 @@ test('reply mute affects current and queued audio; stale playback cannot interru
   const player = await fresh('player')
   let finished = 0
   player.onStateChange(() => {}, () => { finished++ })
-  player.enqueue('first', 'audio/mpeg')
-  player.enqueue('second', 'audio/mpeg')
+  enqueue(player, 'first')
+  enqueue(player, 'second')
   player.setMuted(true)
   assert.equal(clips[0].muted, true)
   clips[0].onended()
@@ -110,7 +117,7 @@ test('reply mute affects current and queued audio; stale playback cannot interru
   player.setMuted(false)
   assert.equal(clips[1].muted, false)
   player.stopAll()
-  player.enqueue('third', 'audio/mpeg')
+  enqueue(player, 'third')
   clips[1].reject(new Error('old call was stopped'))
   await new Promise(setImmediate)
   assert.equal(player.isPlaying(), true)
@@ -332,16 +339,65 @@ test('playback acknowledges completed, muted, failed and stopped clips separatel
   const player = await fresh('player')
   const acknowledgements = []
   player.onStateChange(() => {}, () => {}, (id, state) => acknowledgements.push([id, state]))
-  player.enqueue('one', 'audio/mpeg', 'one')
+  enqueue(player, 'one', 'one')
   clips[0].onended()
   player.setMuted(true)
-  player.enqueue('two', 'audio/mpeg', 'two')
+  enqueue(player, 'two', 'two')
   clips[1].onended()
-  player.enqueue('three', 'audio/mpeg', 'three')
+  enqueue(player, 'three', 'three')
   clips[2].onerror('fixture decoding failure')
-  player.enqueue('four', 'audio/mpeg', 'four')
+  enqueue(player, 'four', 'four')
   player.stopAll()
   assert.deepEqual(acknowledgements, [['one','ended'], ['two','muted'], ['three','error'], ['four','stopped']])
+})
+
+test('split PCM headers and samples stream early with one acknowledgement per reply', async t => {
+  const nodes = []
+  class Context {
+    currentTime = 0
+    createGain() { return {gain:{}, connect() {}} }
+    createBuffer(channels, frames, rate) {
+      assert.equal(channels, 1)
+      return {duration: frames / rate, getChannelData:() => new Float32Array(frames)}
+    }
+    createBufferSource() {
+      return {connect() {}, start(at) { nodes.push({at, node:this}) }}
+    }
+    async resume() {}
+    async close() {}
+  }
+  globalThis.AudioContext = Context
+  t.after(() => { delete globalThis.AudioContext })
+  const player = await fresh('player')
+  const acks = []
+  player.onStateChange(() => {}, () => {}, (...args) => acks.push(args))
+  const wav = Buffer.alloc(44 + 4800)
+  wav.write('RIFF')
+  wav.write('WAVEfmt ', 8)
+  wav.writeUInt32LE(16, 16)
+  wav.writeUInt16LE(1, 20)
+  wav.writeUInt16LE(1, 22)
+  wav.writeUInt32LE(24000, 24)
+  wav.writeUInt16LE(16, 34)
+  wav.write('data', 36)
+  player.begin(null)
+  player.write(wav.subarray(0, 17))
+  player.write(wav.subarray(17, 2445))
+  assert.equal(nodes.length, 1)
+  player.write(wav.subarray(2445))
+  player.endClip()
+  assert.equal(nodes[1].at, 0.05)
+  nodes[1].node.onended()
+  assert.equal(player.isPlaying(), true)
+  player.begin('pcm')
+  player.write(wav.subarray(44))
+  player.endClip()
+  player.endReply('record')
+  assert.deepEqual(acks, [])
+  player.setMuted(true)
+  nodes[2].node.onended()
+  assert.deepEqual(acks, [['record','muted']])
+  assert.equal(player.isPlaying(), false)
 })
 
 test('WebSocket controls carry call IDs and obsolete sockets cannot affect a new call', async () => {
@@ -362,7 +418,12 @@ test('WebSocket controls carry call IDs and obsolete sockets cannot affect a new
   }}}
   const manager = await fresh('ws')
   const states = []
-  manager.connect(() => {}, state => states.push(state))
+  const frames = []
+  manager.connect(data => frames.push(data), state => states.push(state))
+  assert.equal(sockets[0].binaryType, 'arraybuffer')
+  const bytes = new Uint8Array([1,2,3])
+  sockets[0].onmessage({data:bytes.buffer})
+  assert.deepEqual(frames, [{type:'chunk', bytes}])
   const staleOpen = sockets[0].onopen
   const staleClose = sockets[0].onclose
   manager.sendControl('start', {call_id:'call-one'})

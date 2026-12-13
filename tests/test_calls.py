@@ -16,7 +16,7 @@ from core.chat.message_elements import Record, Text
 from core.chat.message_utils import KiraIMMessage, MessageChain
 from core.chat.session import User
 from core.prompt_manager import Prompt
-from core.provider import LLMRequest, LLMResponse
+from core.provider import LLMRequest, LLMResponse, LLMStreamChunk
 
 pytestmark = pytest.mark.anyio
 
@@ -34,6 +34,9 @@ class Socket:
 
     async def send_json(self, data):
         self.frames.append(data)
+
+    async def send_bytes(self, data):
+        self.frames.append({"type": "chunk", "data": data})
 
     def control(self, kind, **values):
         self.inbox.put_nowait(
@@ -442,6 +445,121 @@ async def test_cleanup_can_finalize_after_exhausted_progress_budget(
     assert "unconfirmed" in records.messages[0].chain[0].text
 
 
+async def test_streams_before_either_model_finishes_and_commits_one_reply(plugin, call):
+    socket = call.ws = Socket()
+    first_sent = asyncio.Event()
+    release = asyncio.Event()
+    spoken = []
+
+    async def chat(request):
+        yield LLMStreamChunk(delta_reasoning="private")
+        yield LLMStreamChunk(delta_text="第一句。")
+        await first_sent.wait()
+        yield LLMStreamChunk(delta_text="Second sentence", is_final=True)
+        release.set()
+
+    async def synthesize(text):
+        spoken.append(text)
+        yield b"first"
+        assert socket.frames[-1] == {"type": "chunk", "data": b"first"}
+        first_sent.set()
+        await release.wait()
+        yield b"second"
+
+    plugin.test_model.chat_stream = chat
+    plugin.test_model.text_to_speech_stream = synthesize
+    await asyncio.wait_for(call._turn("silence", None), 3)
+    assert spoken == ["第一句。", "Second sentence"]
+    assert [f["data"] for f in socket.frames if f["type"] == "chunk"] == [
+        b"first",
+        b"second",
+    ] * 2
+    assert [f["delta"] for f in socket.frames if f["type"] == "caption"] == spoken
+    assert len(call.playbacks) == 1
+    assert socket.frames[-1] == {"type": "reply_end", "id": next(iter(call.playbacks))}
+    records = await call.ctx.message_history.list_messages(call.session.sid)
+    assert len(records.messages) == 1
+    assert "".join(spoken) in records.messages[0].chain[0].text
+    assert call.turns[-1][0].role == "user"
+
+
+async def test_reconnect_mid_sentence_continues_without_replaying_header(
+    plugin, call, monkeypatch
+):
+    first, resumed = Socket(), Socket()
+    ready = asyncio.Event()
+    release = asyncio.Event()
+
+    async def synthesize(text):
+        yield b"header"
+        ready.set()
+        await release.wait()
+        yield b"samples"
+
+    plugin.test_model.text_to_speech_stream = synthesize
+    monkeypatch.setattr(call_module, "summarize", AsyncMock(return_value="facts"))
+    await call.attach(first)
+    await until(lambda: call.ready)
+    call.results.append("Done")
+    call.set_availability(True)
+    await asyncio.wait_for(ready.wait(), 3)
+    call.detach()
+    release.set()
+    await until(lambda: not call.busy)
+    await call.attach(resumed)
+    assert [f["data"] for f in first.frames if f["type"] == "chunk"] == [b"header"]
+    assert [f["data"] for f in resumed.frames if f["type"] == "chunk"] == [b"samples"]
+    assert [f["type"] for f in resumed.frames].count("reply_end") == 1
+
+
+async def test_late_tool_cancels_provisional_audio_and_caption(plugin, call):
+    socket = call.ws = Socket()
+    streaming = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def chat(request):
+        yield LLMStreamChunk(delta_text="Goodbye! ")
+        await streaming.wait()
+        yield LLMStreamChunk(
+            tool_calls_delta=[
+                {"id": "end", "function": {"name": "end_call", "arguments": "{}"}}
+            ],
+            is_final=True,
+        )
+
+    async def synthesize(text):
+        try:
+            yield b"part"
+            streaming.set()
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    plugin.test_model.chat_stream = chat
+    plugin.test_model.text_to_speech_stream = synthesize
+    await asyncio.wait_for(call._turn("silence", None), 3)
+    assert closed.is_set() and call.end_requested
+    assert socket.frames[-1] == {"type": "discard"}
+    assert not call.playbacks
+    assert not (await call.ctx.message_history.list_messages(call.session.sid)).messages
+
+
+async def test_stream_failure_marks_reply_failed(plugin, call):
+    socket = call.ws = Socket()
+
+    async def synthesize(text):
+        yield b"partial"
+        raise RuntimeError("speech interrupted")
+
+    plugin.test_model.text_to_speech_stream = synthesize
+    with pytest.raises(RuntimeError, match="speech interrupted"):
+        await call._turn("silence", None)
+    assert socket.frames[-1] == {"type": "discard"}
+    assert not call.playbacks
+    records = await call.ctx.message_history.list_messages(call.session.sid)
+    assert records.messages[0].status == "failed"
+
+
 async def test_real_voice_tool_loop_delegates_without_waiting_for_main_agent(
     plugin, call, monkeypatch
 ):
@@ -449,7 +567,7 @@ async def test_real_voice_tool_loop_delegates_without_waiting_for_main_agent(
         call_module, "speech_to_text", AsyncMock(return_value="check my schedule")
     )
     monkeypatch.setattr(
-        call_module,
+        plugin.test_model,
         "text_to_speech",
         AsyncMock(return_value=Record("data:audio/mpeg;base64,Zml4dHVyZQ==")),
     )
@@ -476,7 +594,7 @@ async def test_real_voice_tool_loop_delegates_without_waiting_for_main_agent(
     assert plugin.test_model.chat.await_count == 2
     assert len(plugin.bridge.tasks) == 1
     assert next(iter(plugin.bridge.tasks.values())).status == "pending"
-    audio = next(frame for frame in socket.frames if frame["type"] == "audio")
+    audio = next(frame for frame in socket.frames if frame["type"] == "reply_end")
     assert audio["id"] in call.playbacks
     records = await call.ctx.message_history.list_messages(call.session.sid)
     assert len(records.messages) == 2
@@ -531,7 +649,7 @@ async def test_ai_end_call_stops_the_real_tool_loop_and_hands_back_tasks(
         call_module, "speech_to_text", AsyncMock(return_value="Goodbye, hang up now")
     )
     tts = AsyncMock()
-    monkeypatch.setattr(call_module, "text_to_speech", tts)
+    monkeypatch.setattr(plugin.test_model, "text_to_speech", tts)
     request_id = None
     if tasks_enabled:
         request_id = json.loads(await plugin.bridge.request(call, "finish my report"))[
@@ -565,7 +683,7 @@ async def test_ai_end_call_stops_the_real_tool_loop_and_hands_back_tasks(
     assert call.end_requested and not call.active and not call.listening
     assert call.closed_at > 0 and call.disconnect_timer is None
     assert socket.frames[-1] == {"type": "ended"}
-    assert not any(frame["type"] in {"audio", "error"} for frame in socket.frames)
+    assert not any(frame["type"] in {"clip", "error"} for frame in socket.frames)
     socket.close.assert_awaited_once_with(code=1000)
     plugin.test_model.chat.assert_awaited_once()
     request = plugin.test_model.chat.await_args.args[0]
@@ -638,12 +756,10 @@ async def test_ai_end_call_over_websocket_finishes_unconfirmed_playback(
         call_module, "speech_to_text", AsyncMock(return_value="Please hang up")
     )
     tts = AsyncMock()
-    monkeypatch.setattr(call_module, "text_to_speech", tts)
+    monkeypatch.setattr(plugin.test_model, "text_to_speech", tts)
     plugin.test_model.chat.return_value = LLMResponse(
         "",
-        tool_calls=[
-            {"id": "end", "function": {"name": "end_call", "arguments": "{}"}}
-        ],
+        tool_calls=[{"id": "end", "function": {"name": "end_call", "arguments": "{}"}}],
     )
     socket = Socket()
     socket.close.side_effect = lambda **_: socket.inbox.put_nowait(
@@ -654,7 +770,9 @@ async def test_ai_end_call_over_websocket_finishes_unconfirmed_playback(
     try:
         await until(lambda: any(f["type"] == "ready" for f in socket.frames))
         call = next(iter(plugin.calls.values()))
-        record_id = await call.history.write("assistant", "An unconfirmed earlier reply")
+        record_id = await call.history.write(
+            "assistant", "An unconfirmed earlier reply"
+        )
         call.playbacks.add(record_id)
         socket.inbox.put_nowait({"type": "websocket.receive", "bytes": b"goodbye"})
         socket.control("audio_end", mime="audio/webm", utterance_id="goodbye")
@@ -695,7 +813,7 @@ async def test_silence_over_websocket_generates_only_an_assistant_reply(
     stt = AsyncMock()
     monkeypatch.setattr(call_module, "speech_to_text", stt)
     monkeypatch.setattr(
-        call_module,
+        plugin.test_model,
         "text_to_speech",
         AsyncMock(return_value=Record("data:audio/mpeg;base64,Zml4dHVyZQ==")),
     )
@@ -705,7 +823,7 @@ async def test_silence_over_websocket_generates_only_an_assistant_reply(
     try:
         await until(lambda: any(f["type"] == "ready" for f in socket.frames))
         socket.control("availability", available=True, listening=True)
-        await until(lambda: any(f["type"] == "audio" for f in socket.frames))
+        await until(lambda: any(f["type"] == "reply_end" for f in socket.frames))
         stt.assert_not_awaited()
         plugin.ctx.publish_notice.assert_not_awaited()
         plugin.test_model.chat.assert_awaited_once()
@@ -722,7 +840,7 @@ async def test_silence_over_websocket_generates_only_an_assistant_reply(
         assert len(session.content) == 1
         assert session.content[0][0]["role"] == "assistant"
         assert "Internal silence timer" not in session.content[0][0]["content"]
-        audio = next(f for f in socket.frames if f["type"] == "audio")
+        audio = next(f for f in socket.frames if f["type"] == "reply_end")
         record = await plugin.ctx.message_history.get_message(audio["id"])
         assert "A brief spoken reply" in record.chain[0].text
         assert record.status == "pending"
@@ -882,7 +1000,7 @@ async def test_reconnect_delivers_task_reply_generated_while_disconnected(
             await release.wait()
         return LLMResponse("Your task is complete.")
 
-    async def speech_reply(**_):
+    async def speech_reply(*_, **kwargs):
         if phase == "tts":
             entered.set()
             await release.wait()
@@ -890,7 +1008,7 @@ async def test_reconnect_delivers_task_reply_generated_while_disconnected(
 
     monkeypatch.setattr(call_module, "summarize", AsyncMock(return_value="facts"))
     tts = AsyncMock(side_effect=speech_reply)
-    monkeypatch.setattr(call_module, "text_to_speech", tts)
+    monkeypatch.setattr(plugin.test_model, "text_to_speech", tts)
     plugin.test_model.chat.side_effect = model_reply
     first = Socket()
     await call.attach(first)
@@ -903,7 +1021,7 @@ async def test_reconnect_delivers_task_reply_generated_while_disconnected(
     release.set()
     await until(lambda: not call.busy)
     assert call.outbox and not call.results
-    assert not any(frame["type"] == "audio" for frame in first.frames)
+    assert not any(frame["type"] == "reply_end" for frame in first.frames)
     resumed = Socket()
     await call.attach(resumed)
     assert [frame["type"] for frame in resumed.frames[:2]] == ["bound", "ready"]
@@ -913,8 +1031,8 @@ async def test_reconnect_delivers_task_reply_generated_while_disconnected(
         if frame["type"] == "transcript"
     ]
     assert [frame["text"] for frame in transcripts] == ["Your task is complete."]
-    audio = next(frame for frame in resumed.frames if frame["type"] == "audio")
-    assert audio["data"] == "Zml4dHVyZQ=="
+    audio = next(frame for frame in resumed.frames if frame["type"] == "reply_end")
+    assert {"type": "chunk", "data": b"fixture"} in resumed.frames
     assert resumed.frames[-1] == {"type": "status", "state": "idle"}
     assert not call.outbox
     plugin.test_model.chat.assert_awaited_once()
