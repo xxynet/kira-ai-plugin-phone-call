@@ -10,18 +10,19 @@ from uuid import uuid4
 
 from starlette.websockets import WebSocketDisconnect
 
-from core.agent.base_agent_executor import BaseAgentExecutionContext
+from core.agent.base_agent_executor import AgentStreamDelta, BaseAgentExecutionContext
 from core.agent.config import AgentExecutionConfig, ToolExecutionConfig
 from core.agent.message import OpenAIMessage
 from core.agent.tool import ToolSet
 from core.chat.message_elements import Record
 from core.plugin import logger
 from core.provider import LLMRequest
-from core.utils.common_utils import speech_to_text, text_to_speech
+from core.utils.common_utils import speech_to_text
 from core.utils.tool_utils import BaseTool
 
 from .bridge import RequestMainAgentTool
 from .history import CallHistory, SessionDeletedError, complete_write, summarize
+from .speech import Speech
 
 DEFAULT_PROMPT = (
     "You are speaking with a user in a voice call. Keep replies concise, natural and warm. "
@@ -108,7 +109,10 @@ class CallSession:
         if self.ws is None:
             return False
         try:
-            await self.ws.send_json(data)
+            if isinstance(data, bytes):
+                await self.ws.send_bytes(data)
+            else:
+                await self.ws.send_json(data)
             return True
         except (RuntimeError, OSError, WebSocketDisconnect) as exc:
             logger.warning("[phone-call] unable to send call frame: %s", exc)
@@ -446,57 +450,67 @@ class CallSession:
         )
         tools.add(EndCallTool(self, executor.abort))
         user_message = OpenAIMessage(role="user", content=prompt)
-        task = executor.queue(user_message)
+        context.append_messages(user_message)
+        speech = Speech(self)
+        result = None
+        using_tools = False
+        record_id = None
         try:
-            result = await task
+            async with contextlib.aclosing(executor.run_stream()) as events:
+                async for event in events:
+                    if isinstance(event, AgentStreamDelta):
+                        chunk = event.chunk
+                        if chunk.tool_calls_delta and not using_tools:
+                            using_tools = True
+                            await speech.discard()
+                            speech = Speech(self)
+                        if not using_tools:
+                            await speech.feed(chunk.delta_text)
+                    else:
+                        result = event
+                        if event.has_tool_calls or not event.is_final:
+                            await speech.discard()
+                            speech = Speech(self)
+                        using_tools = False
+            if self.end_requested:
+                await speech.discard()
+                self.turns.append(context.new_messages.copy())
+                return
+            if (
+                not result
+                or result.state != "success"
+                or not result.is_final
+                or result.has_tool_calls
+            ):
+                raise RuntimeError(
+                    result.err
+                    if result and result.err
+                    else "Voice agent ended without a final reply"
+                )
+            text = result.llm_response.text_response or ""
+            if not text.strip():
+                raise ValueError("Voice agent returned an empty reply")
         except BaseException:
             self.turns.append([user_message])
+            await speech.discard()
             raise
-        if self.end_requested:
-            self.turns.append(context.new_messages.copy())
-            return
-        if (
-            result is None
-            or result.state != "success"
-            or not result.is_final
-            or result.has_tool_calls
-        ):
-            self.turns.append([user_message])
-            raise RuntimeError(
-                result.err
-                if result and result.err
-                else "Voice agent ended without a final reply"
-            )
-        # Preserve complete tool exchanges as a unit when trimming old turns.
+
         self.turns.append(context.new_messages.copy())
-        text = result.llm_response.text_response or ""
-        if not text.strip():
-            raise ValueError("Voice agent returned an empty reply")
-        record_id = await self.history.write("assistant", text, source="reply")
-        self.playbacks.add(record_id)
-        await self.send({"type": "transcript", "role": "assistant", "text": text})
-        await self.send({"type": "status", "state": "speaking"})
         try:
-            tts_record = await asyncio.wait_for(
-                text_to_speech(
-                    client=self.settings.get_model(self.ctx, "tts"), text=text
-                ),
-                self.settings.timeouts.tts,
-            )
-            if not tts_record:
-                raise ValueError("Speech synthesis returned no audio")
-            audio = await tts_record.to_base64()
-            await self.send(
-                {
-                    "type": "audio",
-                    "id": record_id,
-                    "data": audio,
-                    "mime": tts_record.mime or "audio/mpeg",
-                }
-            )
+            record_id = await self.history.write("assistant", text, source="reply")
+            if not text.startswith(speech.text):
+                await speech.discard()
+                speech = Speech(self)
+            await speech.feed(text[len(speech.text) :])
+            await self.send({"type": "transcript", "role": "assistant", "text": text})
+            await speech.finish()
+            self.playbacks.add(record_id)
+            await self.send({"type": "reply_end", "id": record_id})
         except BaseException:
-            await self.ctx.message_history.finish_outgoing(
-                record_id, status="failed", error_type="SpeechSynthesisFailed"
-            )
-            self.playbacks.discard(record_id)
+            await speech.discard()
+            if record_id:
+                await self.ctx.message_history.finish_outgoing(
+                    record_id, status="failed", error_type="SpeechSynthesisFailed"
+                )
+                self.playbacks.discard(record_id)
             raise

@@ -1,111 +1,91 @@
-/**
- * Audio playback queue for TTS responses.
- * Plays audio clips sequentially using base64 data URLs.
- */
+import { StreamClip } from './stream-player.js'
 
-let queue = []
-let playing = false
+const replies = []
+let current = null
+let incoming = null
 let muted = false
-let currentAudio = null
+let onPlay, onEnd, onClipEnd
 
-/** @type {Function|null} */
-let onPlayCallback = null
-/** @type {Function|null} */
-let onEndCallback = null
-let onClipEndCallback = null
-
-/**
- * Register callbacks for playback state changes.
- * @param {Function} onPlay - Called when audio starts playing.
- * @param {Function} onEnd  - Called when all queued audio finishes.
- */
-export function onStateChange(onPlay, onEnd, onClipEnd) {
-  onPlayCallback = onPlay
-  onEndCallback = onEnd
-  onClipEndCallback = onClipEnd
+export function onStateChange(start, end, acknowledge) {
+  onPlay = start
+  onEnd = end
+  onClipEnd = acknowledge
 }
 
-/**
- * Enqueue a base64-encoded audio clip for playback.
- * @param {string} base64Data - Raw base64 string (no data: prefix).
- * @param {string} mime       - MIME type, e.g. 'audio/mpeg'.
- */
-export function enqueue(base64Data, mime, id) {
-  queue.push({ base64Data, mime, id })
-  if (!playing) {
-    _playNext()
+// After a reconnect the next clip or reply boundary may arrive without clip_end.
+// Only the newest clip can still be receiving bytes.
+function discardIncompleteClip() {
+  const clip = incoming?.clip
+  if (!clip || clip.ended || clip.closed) return
+  clip.stop()
+  if (current === clip) current = null
+  else incoming.clips.pop()
+  if (incoming.status !== 'error') incoming.status = 'stopped'
+}
+
+export function begin(format) {
+  discardIncompleteClip()
+  if (!incoming) {
+    incoming = {clips: [], status: 'ended', complete: false}
+    replies.push(incoming)
+    if (replies.length === 1) onPlay?.()
+  }
+  incoming.clip = new StreamClip(format)
+  incoming.clips.push(incoming.clip)
+  advance()
+}
+
+export function write(bytes) {
+  incoming?.clip?.write(bytes)
+}
+
+export function endClip() {
+  incoming?.clip?.end()
+}
+
+export function endReply(id) {
+  if (!incoming) return
+  discardIncompleteClip()
+  incoming.id = id
+  incoming.complete = true
+  incoming = null
+  advance()
+}
+
+function advance() {
+  if (current) return
+  const reply = replies[0]
+  if (!reply) return
+  if (reply.clips.length) {
+    current = reply.clips.shift()
+    if (muted && reply.status === 'ended') reply.status = 'muted'
+    current.start(muted, status => {
+      if (status === 'error') reply.status = 'error'
+      current = null
+      advance()
+    })
+  } else if (reply.complete) {
+    replies.shift()
+    onClipEnd?.(reply.id, reply.status)
+    if (!replies.length) onEnd?.()
+    else advance()
   }
 }
 
-function _playNext() {
-  if (queue.length === 0) {
-    playing = false
-    currentAudio = null
-    if (onEndCallback) onEndCallback()
-    return
-  }
-
-  playing = true
-  const { base64Data, mime, id } = queue.shift()
-
-  if (onPlayCallback) onPlayCallback()
-
-  const audio = new Audio(`data:${mime};base64,${base64Data}`)
-  audio.muted = muted
-  currentAudio = audio
-  audio.clipId = id
-  audio.wasMuted = muted
-
-  audio.onended = () => {
-    if (currentAudio !== audio) return
-    onClipEndCallback?.(id, audio.wasMuted ? 'muted' : 'ended')
-    currentAudio = null
-    _playNext()
-  }
-
-  audio.onerror = (e) => {
-    if (currentAudio !== audio) return
-    console.error('[player] audio playback error:', e)
-    onClipEndCallback?.(id, 'error')
-    currentAudio = null
-    _playNext()
-  }
-
-  audio.play().catch((err) => {
-    if (currentAudio !== audio) return
-    console.error('[player] play() rejected:', err)
-    onClipEndCallback?.(id, 'error')
-    currentAudio = null
-    _playNext()
-  })
-}
-
-/**
- * Stop all playback and clear the queue.
- */
 export function stopAll() {
-  queue = []
-  if (currentAudio) {
-    onClipEndCallback?.(currentAudio.clipId, 'stopped')
-    currentAudio.onended = null
-    currentAudio.onerror = null
-    currentAudio.pause()
-    currentAudio.currentTime = 0
-    currentAudio = null
+  current?.stop()
+  current = incoming = null
+  for (const reply of replies.splice(0)) {
+    if (reply.complete) onClipEnd?.(reply.id, 'stopped')
   }
-  playing = false
 }
 
-/** Apply the reply-audio switch to both current and future clips. */
 export function setMuted(value) {
   muted = value
-  if (currentAudio) {
-    currentAudio.muted = muted
-    currentAudio.wasMuted ||= muted
-  }
+  current?.mute(value)
+  if (value && current && replies[0].status === 'ended') replies[0].status = 'muted'
 }
 
-/** Check whether reply audio is currently playing. */
 export function isPlaying() {
-  return playing
+  return replies.length > 0
 }

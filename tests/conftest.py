@@ -36,7 +36,7 @@ async def plugin(tmp_path):
     from core.db.db_mgr import DatabaseManager
     from core.db.service import DatabaseService
     from core.plugin import PluginAgentExecutor
-    from core.provider import LLMResponse
+    from core.provider import LLMModelClient, LLMResponse, TTSModelClient
 
     database = DatabaseManager(
         f"sqlite+aiosqlite:///{(tmp_path / 'calls.db').as_posix()}"
@@ -73,6 +73,9 @@ async def plugin(tmp_path):
     )
     instance = PhoneCallPlugin(ctx, {})
     instance.test_session = session
+    model.text_to_speech = AsyncMock()
+    model.chat_stream = LLMModelClient.chat_stream.__get__(model)
+    model.text_to_speech_stream = TTSModelClient.text_to_speech_stream.__get__(model)
     instance.test_model = model
     yield instance
     await instance.terminate()

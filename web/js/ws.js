@@ -30,6 +30,7 @@ function _doConnect() {
   // Use PluginPageContext.createWebSocket to inject auth token automatically
   const socket = window.PluginPageContext.createWebSocket('/call')
   ws = socket
+  socket.binaryType = 'arraybuffer'
 
   socket.onopen = () => {
     if (ws !== socket) return
@@ -39,7 +40,9 @@ function _doConnect() {
 
   socket.onmessage = (event) => {
     if (ws !== socket) return
-    if (typeof event.data === 'string') {
+    if (event.data instanceof ArrayBuffer) {
+      messageHandler?.({type: 'chunk', bytes: new Uint8Array(event.data)})
+    } else if (typeof event.data === 'string') {
       let data
       try {
         data = JSON.parse(event.data)

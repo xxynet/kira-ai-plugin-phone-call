@@ -10,7 +10,7 @@ English | [简体中文](README.zh.md)
 
 ## Requirements
 
-- KiraAI **3.4.0 or later**, with LLM, STT and TTS models configured through defaults or the plugin's model selections.
+- KiraAI **3.5.0 or later** with streaming agent execution (#519) and streaming TTS (#533). Configure LLM, STT and TTS models through defaults or the plugin's model selections. Reload the plugin and refresh the call page together when updating.
 - A browser with microphone access (HTTPS or localhost).
 - An existing IM session in KiraAI. Subagent sessions and archive-only entries cannot be selected.
 
@@ -73,7 +73,11 @@ Hanging up stops the call's STT/LLM/TTS worker, while already delegated main-age
 
 ## Connection and execution limits
 
-This is **automatic turn-taking**, with capture paused during thinking and playback. Full-duplex interruption is not implemented. LLM text and TTS audio are generated per reply, not streamed.
+This is **automatic turn-taking**, with capture paused during thinking and playback. Full-duplex interruption is not implemented.
+
+Captions update as the agent generates text. The plugin sends successive phrases to TTS in order, so one reply may use several synthesis requests. The browser plays 16-bit PCM WAV and supported MP3 streams as bytes arrive. Other formats buffer one phrase before playback and require browser codec support. Raw OpenAI PCM assumes 24 kHz mono signed 16-bit little-endian samples. KiraAI clients without native streaming deliver a complete model response or audio clip at once.
+
+When the agent starts a tool call, the page drops that step's provisional caption and stops its audio. Speech already played may have been heard. Only the final reply is archived as one message, with one playback acknowledgement after all phrases.
 
 By default, after **30 seconds of uninterrupted microphone listening without caller speech**, the call AI generates one brief, contextual spoken reply. Configure or disable this in **Speak after silence**. Dialing, thinking, playback, microphone mute and disconnects do not count; listening starts a fresh timer when resumed. The default limit is one proactive attempt until the caller submits another utterance or clears the call context. Task results, mute changes and reconnects do not reset the limit; failed attempts count too. With a higher limit, each attempt waits for another full silence interval after playback. Queued speech and task results take priority. These turns use the call persona/context without STT or the main-agent delegation tool. Only the generated assistant reply is archived; the internal timer prompt is not recorded as caller speech.
 
@@ -132,8 +136,8 @@ From the plugin directory:
 
 ```bash
 node --test tests/test_web.mjs tests/test_app.mjs
-ruff check main.py call.py history.py bridge.py config.py tests/conftest.py tests/test_calls.py tests/test_config.py
-ruff format --check main.py call.py history.py bridge.py config.py tests/conftest.py tests/test_calls.py tests/test_config.py
+ruff check main.py call.py speech.py history.py bridge.py config.py tests/conftest.py tests/test_calls.py tests/test_config.py
+ruff format --check main.py call.py speech.py history.py bridge.py config.py tests/conftest.py tests/test_calls.py tests/test_config.py
 ```
 
 The checks use an isolated SQLite database, real KiraAI agent executors/workflow and mocked model/media services. They cover linked archives/context, dialing readiness, microphone and playback controls, same-call reconnects, scoped tools, result queuing, late results, cancellation and deduplication. They do not validate real provider quality, hardware, or end-to-end call latency.

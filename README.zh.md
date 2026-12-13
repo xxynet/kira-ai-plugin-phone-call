@@ -10,7 +10,7 @@
 
 ## 使用条件
 
-- KiraAI **3.4.0 及以上**，通过默认配置或插件的模型选择配置可用的 LLM、STT 和 TTS 模型。
+- KiraAI **3.5.0 及以上**，需包含 Agent 流式执行（#519）和流式 TTS（#533）。通过默认配置或插件的模型选择配置可用的 LLM、STT 和 TTS 模型。更新后请重载插件并刷新通话页面。
 - 浏览器支持麦克风访问，使用 HTTPS 或 localhost。
 - KiraAI 中已有 IM 会话；不能选择子代理会话或仅有历史存档、没有会话记录的条目。
 
@@ -73,7 +73,11 @@ status: progress | needs_input | completed | failed
 
 ## 连接和执行限制
 
-当前采用**自动轮流说话**：思考与播放期间暂停收音，不支持全双工打断。LLM 文本和 TTS 音频按整段生成，不是流式输出。
+当前采用**自动轮流说话**，思考与播放期间暂停收音，不支持全双工打断。
+
+字幕随模型输出逐步更新。插件按顺序分句合成，一次回复可能产生多次 TTS 请求。浏览器可边接收边播放 16 位 PCM WAV 和支持流式播放的 MP3。其他格式按句缓冲，需要浏览器支持相应编码。OpenAI 裸 PCM 按 24 kHz 单声道、有符号 16 位小端格式播放。没有原生流式实现的模型通过 KiraAI 默认接口一次返回完整回复或单句音频。
+
+模型发起工具调用时，页面会撤下当前步骤的临时字幕，并停止该步骤的语音。已经播出的部分可能已被听到。最终回复只归档一条消息，全部句子播放完毕后统一回执。
 
 默认在**麦克风连续聆听 30 秒且用户未说话**后，通话 AI 根据当前人设和上下文自然说一句，可在「静默主动说话」中调整或关闭。拨号、思考、播放、麦克风静音和断线期间不计时，恢复聆听后重新计时。用户再次提交语音或清除通话上下文前，默认最多主动尝试一次；任务结果、切换静音和重连不重置次数，失败也计入。上限调高后，每次播报结束还需再等完整的静默时长。已排队的用户语音和任务结果优先。这些轮次不调用 STT，也不提供委托主代理的工具；只归档 AI 生成的回复，不将内部计时提示保存为用户发言。
 
@@ -132,8 +136,8 @@ python -m pytest data/plugins/kira-ai-plugin-phone-call/tests/test_calls.py data
 
 ```bash
 node --test tests/test_web.mjs tests/test_app.mjs
-ruff check main.py call.py history.py bridge.py config.py tests/conftest.py tests/test_calls.py tests/test_config.py
-ruff format --check main.py call.py history.py bridge.py config.py tests/conftest.py tests/test_calls.py tests/test_config.py
+ruff check main.py call.py speech.py history.py bridge.py config.py tests/conftest.py tests/test_calls.py tests/test_config.py
+ruff format --check main.py call.py speech.py history.py bridge.py config.py tests/conftest.py tests/test_calls.py tests/test_config.py
 ```
 
 测试使用隔离 SQLite 数据库、真实 KiraAI 代理执行器与工作流，以及模拟模型和媒体服务，覆盖消息与上下文关联、拨号就绪、麦克风与播放控制、同一通话重连、工具作用域、结果排队、迟到回传、取消与去重。测试不验证真实供应商质量、硬件或实际通话延迟。

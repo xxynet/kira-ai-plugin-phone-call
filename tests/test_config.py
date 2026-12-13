@@ -245,7 +245,7 @@ async def test_custom_media_and_voice_models_context_budgets_and_disabled_tools(
             "tasks": {"enabled": False},
         },
     )
-    stt_client, tts_client = object(), object()
+    stt_client, tts_client = object(), plugin.test_model
     plugin.ctx.provider_mgr.get_model_client = Mock(
         side_effect=lambda provider, model, kind: {
             "chat": plugin.test_model,
@@ -256,13 +256,13 @@ async def test_custom_media_and_voice_models_context_budgets_and_disabled_tools(
     stt = AsyncMock(return_value="spoken question")
     tts = AsyncMock(return_value=Record("data:audio/mpeg;base64,Zml4dHVyZQ=="))
     monkeypatch.setattr(call_module, "speech_to_text", stt)
-    monkeypatch.setattr(call_module, "text_to_speech", tts)
+    monkeypatch.setattr(tts_client, "text_to_speech", tts)
     call.turns.append([OpenAIMessage(role="user", content="old " * 300)])
     factory = Mock(wraps=plugin.ctx.create_agent_executor)
     plugin.ctx.create_agent_executor = factory
     await call._turn("audio", (b"fixture", "audio/webm"))
     assert stt.await_args.kwargs["client"] is stt_client
-    assert tts.await_args.kwargs["client"] is tts_client
+    tts.assert_awaited_once_with("A brief spoken reply")
     assert factory.call_args.kwargs["config"].max_steps == 3
     assert factory.call_args.kwargs["config"].tool_config.max_tool_calls_per_step == 1
     request = plugin.test_model.chat.await_args.args[0]
@@ -336,7 +336,7 @@ async def test_configured_stage_timeouts_cancel_stalled_requests(
             "speech_to_text",
             stalled if stage == "stt" else AsyncMock(return_value="hello"),
         )
-        monkeypatch.setattr(call_module, "text_to_speech", stalled)
+        monkeypatch.setattr(plugin.test_model, "text_to_speech", stalled)
         operation = call._turn("audio", (b"fixture", "audio/webm"))
     task = asyncio.create_task(operation)
     try:
