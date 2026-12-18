@@ -1411,3 +1411,48 @@ async def test_expired_disconnect_records_once_without_delegation(plugin, call):
     assert all(record.is_notice for record in records.messages)
     assert "Reconnection timed out" in records.messages[0].chain[0].text
     plugin.ctx.publish_notice.assert_not_awaited()
+
+
+async def test_lookahead_wait_does_not_spend_synthesis_budget(plugin, call):
+    call.settings = CallSettings(timeouts={"tts": 0.5})
+    socket = call.ws = Socket()
+    second_started = asyncio.Event()
+
+    async def synthesize(text):
+        if text == "First!":
+            await second_started.wait()
+            await asyncio.sleep(0.32)
+            yield b"first"
+        else:
+            second_started.set()
+            yield b"second"
+            await asyncio.sleep(0.32)
+            yield b"tail"
+
+    plugin.test_model.text_to_speech_stream = synthesize
+    speech = call_module.Speech(call)
+    await speech.feed("First! Second!")
+    await asyncio.wait_for(speech.finish(), 2)
+    assert [f["data"] for f in socket.frames if f["type"] == "chunk"] == [
+        b"first",
+        b"second",
+        b"tail",
+    ]
+
+
+async def test_synthesis_timeout_is_shared_across_chunks(plugin, call):
+    call.settings = CallSettings(timeouts={"tts": 0.3})
+    socket = call.ws = Socket()
+
+    async def synthesize(text):
+        await asyncio.sleep(0.18)
+        yield b"first"
+        await asyncio.sleep(0.18)
+        yield b"late"
+
+    plugin.test_model.text_to_speech_stream = synthesize
+    speech = call_module.Speech(call)
+    await speech.feed("Hello!")
+    with pytest.raises(asyncio.TimeoutError):
+        await speech.finish()
+    assert [f["data"] for f in socket.frames if f["type"] == "chunk"] == [b"first"]

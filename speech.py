@@ -49,14 +49,7 @@ class Speech:
                 if len(requests) == 2:
                     await requests.pop(0)
                 previous = requests[-1] if requests else None
-                requests.append(
-                    asyncio.create_task(
-                        asyncio.wait_for(
-                            self._speak(sentence, previous),
-                            self.call.settings.timeouts.tts,
-                        )
-                    )
-                )
+                requests.append(asyncio.create_task(self._speak(sentence, previous)))
             for request in requests:
                 await request
         finally:
@@ -120,8 +113,17 @@ class Speech:
         if isinstance(extra, dict):
             audio_format = extra.get("response_format", audio_format)
         first = True
+        # Charge only provider reads against one cumulative per-sentence budget.
+        remaining = self.call.settings.timeouts.tts
+        loop = asyncio.get_running_loop()
         async with aclosing(client.text_to_speech_stream(sentence)) as chunks:
-            async for chunk in chunks:
+            while True:
+                started = loop.time()
+                try:
+                    chunk = await asyncio.wait_for(anext(chunks), remaining)
+                except StopAsyncIteration:
+                    break
+                remaining -= loop.time() - started
                 if not chunk:
                     continue
                 if first:

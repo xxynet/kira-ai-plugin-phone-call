@@ -482,6 +482,7 @@ async function init() {
     speakerEnabled = !speakerEnabled
     player.setMuted(!speakerEnabled)
     ringback.setMuted(!speakerEnabled)
+    if (hangupTone) hangupTone.muted = !speakerEnabled
     render()
   })
   $('btn-captions').addEventListener('click', () => showCaptions($('caption-panel').hidden))

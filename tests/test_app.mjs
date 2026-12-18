@@ -71,7 +71,7 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
   const tones = []
   globalThis.Audio = class {
     constructor(src) { this.src = src }
-    async play() { tones.push(this.src) }
+    async play() { tones.push(this) }
     pause() {}
   }
   let source = await readFile(new URL('../web/js/app.js', import.meta.url), 'utf8')
@@ -202,7 +202,12 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
       const count = controls.length
       const previousDisposals = disposals
       onMessage({type:'ended'})
-      assert.deepEqual(tones, ['./audio/hangup.mp3'])
+      assert.deepEqual(tones.map(tone => tone.src), ['./audio/hangup.mp3'])
+      element('btn-speaker').handlers.click()
+      assert.equal(tones[0].muted, true)
+      element('btn-speaker').handlers.click()
+      assert.equal(tones[0].muted, false)
+      assert.equal(tones.length, 1)
       onMessage({type:'status', state:'idle'})
       await new Promise(setImmediate)
       assert.equal(controls.length, count)
