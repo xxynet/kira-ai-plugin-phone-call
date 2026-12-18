@@ -212,7 +212,7 @@ class PhoneCallPlugin(BasePlugin):
                 elif call is None or call.ws is not ws:
                     raise ValueError("Start a call before sending audio or controls")
                 elif kind == "hangup":
-                    await call.close()
+                    await call.close("user")
                     break
                 elif kind == "audio_end":
                     call.submit_audio(

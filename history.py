@@ -37,7 +37,9 @@ async def summarize(ctx, session, *, settings: CallSettings | None = None):
     lines = []
     remaining = settings.history.input_chars
     for record in page.messages:
-        if record.is_notice:
+        if record.is_notice and not (
+            record.platform == "phone_call" and record.sender_id == "phone-call-events"
+        ):
             continue
         parts = []
         for element in record.chain:
@@ -106,6 +108,8 @@ class CallHistory:
             )
         now = datetime.now(self.ctx.get_timezone()).isoformat(timespec="seconds")
         label = {
+            "call_start": "语音通话已接通 / Voice call connected",
+            "call_end": "语音通话已结束 / Voice call ended",
             "speech": "用户在语音通话中说 / User said in voice call",
             "reply": "AI 语音回复（生成，不代表已听到） / Generated voice reply; hearing unconfirmed",
             "task_result": "通话任务回传（内部交接，非用户发言） / Internal call task result",
@@ -137,8 +141,10 @@ class CallHistory:
                     self_id="phone-call-assistant",
                     chain=chain,
                     timestamp=int(time.time()),
-                    sender=User(f"webui:{self.owner}", f"{self.owner} (voice call)"),
-                    is_notice=source == "task_result",
+                    sender=User("phone-call-events", "通话事件 / Voice call event")
+                    if source in {"call_start", "call_end"}
+                    else User(f"webui:{self.owner}", f"{self.owner} (voice call)"),
+                    is_notice=source != "speech",
                 ),
                 self.session.sid,
                 "phone_call",

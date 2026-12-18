@@ -1,4 +1,4 @@
-"""Stream one provisional agent step into sequential speech requests."""
+"""Stream one provisional agent step into ordered speech with one lookahead request."""
 
 import asyncio
 import re
@@ -43,6 +43,21 @@ class Speech:
             raise ValueError("Speech synthesis returned no audio")
 
     async def _run(self):
+        requests = []
+        try:
+            async for sentence in self._sentences():
+                if len(requests) == 2:
+                    await requests.pop(0)
+                previous = requests[-1] if requests else None
+                requests.append(asyncio.create_task(self._speak(sentence, previous)))
+            for request in requests:
+                await request
+        finally:
+            for request in requests:
+                request.cancel()
+            await asyncio.gather(*requests, return_exceptions=True)
+
+    async def _sentences(self):
         pending = ""
         loop = asyncio.get_running_loop()
         deadline = None
@@ -58,14 +73,18 @@ class Speech:
                     part = ""
             if part:
                 pending += part
-                if deadline is None and len(pending.strip()) >= 6:
+                if deadline is None and (
+                    len(pending.strip()) >= 6 or _BOUNDARY.search(pending)
+                ):
                     deadline = loop.time() + 0.65
             while pending:
                 cut = next(
                     (
                         m.end()
                         for m in _BOUNDARY.finditer(pending)
-                        if m.start() >= 12 or m[0][0] in "。！？!?；;\n."
+                        if m.start() >= 12
+                        or len(re.findall(r"\w", pending[: m.start()])) >= 4
+                        and m[0][0] in "。！？!?；;\n."
                     ),
                     0,
                 )
@@ -79,15 +98,13 @@ class Speech:
                 sentence, pending = pending[:cut].strip(), pending[cut:]
                 deadline = None
                 if sentence and sentence.strip("。！？!?；;.,，、：:…’”」』"):
-                    await asyncio.wait_for(
-                        self._speak(sentence), self.call.settings.timeouts.tts
-                    )
-                if len(pending.strip()) >= 6:
+                    yield sentence
+                if len(pending.strip()) >= 6 or _BOUNDARY.search(pending):
                     deadline = loop.time() + 0.65
             if part is None:
                 return
 
-    async def _speak(self, sentence):
+    async def _speak(self, sentence, previous):
         client = self.call.settings.get_model(self.call.ctx, "tts")
         config = getattr(client.model, "model_config", None) or {}
         advanced = config.get("section_advanced")
@@ -96,11 +113,23 @@ class Speech:
         if isinstance(extra, dict):
             audio_format = extra.get("response_format", audio_format)
         first = True
+        # Charge only provider reads against one cumulative per-sentence budget.
+        remaining = self.call.settings.timeouts.tts
+        loop = asyncio.get_running_loop()
         async with aclosing(client.text_to_speech_stream(sentence)) as chunks:
-            async for chunk in chunks:
+            while True:
+                started = loop.time()
+                try:
+                    chunk = await asyncio.wait_for(anext(chunks), remaining)
+                except StopAsyncIteration:
+                    break
+                remaining -= loop.time() - started
                 if not chunk:
                     continue
                 if first:
+                    # Hold only the first chunk until the previous clip ends.
+                    if previous is not None:
+                        await asyncio.shield(previous)
                     if not self.started:
                         await self.call.send({"type": "status", "state": "speaking"})
                         self.started = True

@@ -512,7 +512,7 @@ async def test_reconnect_mid_sentence_continues_without_replaying_header(
     assert [f["type"] for f in resumed.frames].count("reply_end") == 1
 
 
-async def test_late_tool_cancels_provisional_audio_and_caption(plugin, call):
+async def test_late_end_call_preserves_provisional_audio_and_caption(plugin, call):
     socket = call.ws = Socket()
     streaming = asyncio.Event()
     closed = asyncio.Event()
@@ -531,7 +531,7 @@ async def test_late_tool_cancels_provisional_audio_and_caption(plugin, call):
         try:
             yield b"part"
             streaming.set()
-            await asyncio.Event().wait()
+            yield b"tail"
         finally:
             closed.set()
 
@@ -539,9 +539,13 @@ async def test_late_tool_cancels_provisional_audio_and_caption(plugin, call):
     plugin.test_model.text_to_speech_stream = synthesize
     await asyncio.wait_for(call._turn("silence", None), 3)
     assert closed.is_set() and call.end_requested
-    assert socket.frames[-1] == {"type": "discard"}
-    assert not call.playbacks
-    assert not (await call.ctx.message_history.list_messages(call.session.sid)).messages
+    assert socket.frames[-1] == {"type": "reply_end", "id": call.farewell_id}
+    assert call.farewell_id in call.playbacks
+    assert not any(f["type"] == "discard" for f in socket.frames)
+    assert (
+        "Goodbye!"
+        in (await call.ctx.message_history.get_message(call.farewell_id)).chain[0].text
+    )
 
 
 async def test_stream_failure_marks_reply_failed(plugin, call):
@@ -704,7 +708,7 @@ async def test_ai_end_call_stops_the_real_tool_loop_and_hands_back_tasks(
     else:
         plugin.ctx.publish_notice.assert_not_awaited()
     records = await call.ctx.message_history.list_messages(call.session.sid)
-    assert len(records.messages) == int(kind == "audio")
+    assert len(records.messages) == 2 + int(kind == "audio")
 
 
 @pytest.mark.parametrize("failure", ["disconnect", "send", "close"])
@@ -835,11 +839,12 @@ async def test_silence_over_websocket_generates_only_an_assistant_reply(
         records = await plugin.ctx.message_history.list_messages(
             plugin.test_session.sid
         )
-        assert len(records.messages) == 1
+        assert len(records.messages) == 2
         session = await plugin.ctx.session_mgr.get_session(plugin.test_session.sid)
-        assert len(session.content) == 1
-        assert session.content[0][0]["role"] == "assistant"
-        assert "Internal silence timer" not in session.content[0][0]["content"]
+        assert len(session.content) == 2
+        assert session.content[0][0]["_extra"]["kind"] == "call_start"
+        assert session.content[1][0]["role"] == "assistant"
+        assert "Internal silence timer" not in session.content[1][0]["content"]
         audio = next(f for f in socket.frames if f["type"] == "reply_end")
         record = await plugin.ctx.message_history.get_message(audio["id"])
         assert "A brief spoken reply" in record.chain[0].text
@@ -1300,3 +1305,154 @@ async def test_real_main_workflow_executes_reply_tool_and_preserves_session_memo
     if not hangup:
         assert "通话任务回传" in content
     assert "reply_to_call" in content
+
+
+async def test_short_lead_in_and_ordered_lookahead(plugin, call):
+    socket = call.ws = Socket()
+    second_started = asyncio.Event()
+    spoken = []
+
+    async def synthesize(text):
+        spoken.append(text)
+        if len(spoken) == 1:
+            yield b"first"
+            await second_started.wait()
+            yield b"tail"
+        else:
+            second_started.set()
+            yield b"next"
+
+    plugin.test_model.text_to_speech_stream = synthesize
+    speech = call_module.Speech(call)
+    await speech.feed("嗯？")
+    await asyncio.sleep(0.02)
+    assert not spoken
+    await speech.feed("怎么啦？我在听呢。")
+    await asyncio.wait_for(speech.finish(), 2)
+    assert spoken == ["嗯？怎么啦？", "我在听呢。"]
+    assert [f["data"] for f in socket.frames if f["type"] == "chunk"] == [
+        b"first",
+        b"tail",
+        b"next",
+    ]
+
+
+@pytest.mark.parametrize("manual", [False, True])
+async def test_farewell_waits_for_receipt_and_records_one_lifecycle(
+    plugin, call, manual
+):
+    call.settings = CallSettings(history={"enabled": False})
+    plugin.test_model.chat.return_value = LLMResponse(
+        "好的，那我挂了哦。",
+        tool_calls=[{"id": "end", "function": {"name": "end_call", "arguments": "{}"}}],
+    )
+
+    async def synthesize(text):
+        assert text == "好的，那我挂了哦。"
+        yield b"bye"
+
+    plugin.test_model.text_to_speech_stream = synthesize
+    socket = Socket()
+    await call.attach(socket)
+    await until(lambda: call.ready)
+    call.results.append("done")
+    call.set_availability(True)
+    await until(lambda: any(f["type"] == "reply_end" for f in socket.frames))
+    assert call.active and not socket.close.called
+    assert not any(f["type"] == "ended" for f in socket.frames)
+    call.detach()
+    resumed = Socket()
+    await call.attach(resumed)
+    if manual:
+        await asyncio.wait_for(call.close("user"), 2)
+    else:
+        await call.finish_playback(call.farewell_id, "ended")
+        await asyncio.wait_for(call.worker, 2)
+        assert resumed.frames[-1]["type"] == "ended"
+    await call.close()
+    session = await call.ctx.session_mgr.get_session(call.session.sid)
+    assert [turn[0]["_extra"]["kind"] for turn in session.content] == [
+        "call_start",
+        "reply",
+        "call_end",
+    ]
+    end = session.content[-1][0]["content"]
+    assert ("Caller hung up" if manual else "AI hung up") in end
+    assert "Duration:" in end
+    await summarize(plugin.ctx, call.session)
+    log = plugin.test_model.chat.await_args.args[0].messages[-1].content
+    assert "Voice call connected" in log and "Voice call ended" in log
+    plugin.ctx.publish_notice.assert_not_awaited()
+
+
+async def test_short_only_reply_flushes_on_finish(plugin, call):
+    socket = call.ws = Socket()
+
+    async def synthesize(text):
+        assert text == "嗯？"
+        yield b"short"
+
+    plugin.test_model.text_to_speech_stream = synthesize
+    speech = call_module.Speech(call)
+    await speech.feed("嗯？")
+    await speech.finish()
+    assert socket.frames[-1]["type"] == "clip_end"
+
+
+async def test_expired_disconnect_records_once_without_delegation(plugin, call):
+    call.settings = CallSettings(history={"enabled": False}, timeouts={"reconnect": 0})
+    await call.attach(Socket())
+    await until(lambda: call.started_at is not None)
+    call.detach()
+    await asyncio.wait_for(call.disconnect_timer, 2)
+    await call.close()
+    records = await plugin.ctx.message_history.list_messages(call.session.sid)
+    assert len(records.messages) == 2
+    assert all(record.is_notice for record in records.messages)
+    assert "Reconnection timed out" in records.messages[0].chain[0].text
+    plugin.ctx.publish_notice.assert_not_awaited()
+
+
+async def test_lookahead_wait_does_not_spend_synthesis_budget(plugin, call):
+    call.settings = CallSettings(timeouts={"tts": 0.5})
+    socket = call.ws = Socket()
+    second_started = asyncio.Event()
+
+    async def synthesize(text):
+        if text == "First!":
+            await second_started.wait()
+            await asyncio.sleep(0.32)
+            yield b"first"
+        else:
+            second_started.set()
+            yield b"second"
+            await asyncio.sleep(0.32)
+            yield b"tail"
+
+    plugin.test_model.text_to_speech_stream = synthesize
+    speech = call_module.Speech(call)
+    await speech.feed("First! Second!")
+    await asyncio.wait_for(speech.finish(), 2)
+    assert [f["data"] for f in socket.frames if f["type"] == "chunk"] == [
+        b"first",
+        b"second",
+        b"tail",
+    ]
+
+
+async def test_synthesis_timeout_is_shared_across_chunks(plugin, call):
+    call.settings = CallSettings(timeouts={"tts": 0.3})
+    socket = call.ws = Socket()
+
+    async def synthesize(text):
+        await asyncio.sleep(0.18)
+        yield b"first"
+        await asyncio.sleep(0.18)
+        yield b"late"
+
+    plugin.test_model.text_to_speech_stream = synthesize
+    speech = call_module.Speech(call)
+    await speech.feed("Hello!")
+    with pytest.raises(asyncio.TimeoutError):
+        await speech.finish()
+    assert [f["data"] for f in socket.frames if f["type"] == "chunk"] == [b"first"]

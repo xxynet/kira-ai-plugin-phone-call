@@ -68,6 +68,12 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
     sessions:{loadSessions:async () => [{id:'chat:dm:user', title:'Alice'}]},
   }
   globalThis.__phoneAppTest = stubs
+  const tones = []
+  globalThis.Audio = class {
+    constructor(src) { this.src = src }
+    async play() { tones.push(this) }
+    pause() {}
+  }
   let source = await readFile(new URL('../web/js/app.js', import.meta.url), 'utf8')
   const pickerSource = await readFile(new URL('../web/js/session-picker.js', import.meta.url), 'utf8')
   source = source.replace(/^import .* from '\.\/([\w-]+)\.js'$/gm, (line, name) => {
@@ -196,6 +202,12 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
       const count = controls.length
       const previousDisposals = disposals
       onMessage({type:'ended'})
+      assert.deepEqual(tones.map(tone => tone.src), ['./audio/hangup.mp3'])
+      element('btn-speaker').handlers.click()
+      assert.equal(tones[0].muted, true)
+      element('btn-speaker').handlers.click()
+      assert.equal(tones[0].muted, false)
+      assert.equal(tones.length, 1)
       onMessage({type:'status', state:'idle'})
       await new Promise(setImmediate)
       assert.equal(controls.length, count)
