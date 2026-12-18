@@ -18,6 +18,7 @@ let micMuted = false
 let speakerEnabled = true
 let callGeneration = 0
 let microphoneTask = null
+let hangupTone = null
 let startedAt = null
 let durationTimer = null
 let personaName = ''
@@ -363,6 +364,7 @@ async function startCall() {
   callActive = true
   busy = false
   micMuted = false
+  hangupTone?.pause()
   startedAt = null
   $('call-duration').textContent = '00:00'
   clearError()
@@ -419,6 +421,14 @@ async function endCall(notifyServer = true) {
   pendingAck = null
   callReady = false
   player.stopAll()
+  if (startedAt !== null && speakerEnabled) {
+    try {
+      hangupTone = new Audio('./audio/hangup.mp3')
+      void hangupTone.play().catch(error => console.error('[hangup]', error))
+    } catch (error) {
+      console.error('[hangup]', error)
+    }
+  }
   updateDuration()
   clearInterval(durationTimer)
   durationTimer = null

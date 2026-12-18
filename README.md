@@ -40,6 +40,8 @@ Recognized caller speech and generated AI replies are saved progressively to the
 
 The selected session's normal context retention rules still apply. Calls do not forward every utterance to the original IM platform. **Clear conversation** resets only the current call's local turns; it does not delete the selected session's history, context, or delegated tasks. A deleted session is not recreated by call memory writes.
 
+Connected calls add start and end events to the session archive and memory, including the duration and reason for ending. Reconnecting keeps the same call. The speaker switch controls the local hangup sound ([getting hung up on three beeps.wav](https://freesound.org/people/lyd4tuna/sounds/453267/) · lyd4tuna · CC0).
+
 ## Doing work during a call
 
 The call LLM always has a tool scoped to the current call:
@@ -48,7 +50,7 @@ The call LLM always has a tool scoped to the current call:
 end_call() -> "Call ended. Do not call more tools or generate a spoken reply."
 ```
 
-The AI can hang up when the caller asks or the conversation has naturally ended. Hangup is immediate: no further model steps, tools or spoken reply run in that turn. The browser shows **Call ended**, stops playback, releases the microphone and stops reconnecting. Brief silence alone is not a reason to hang up. This tool remains available when main-agent delegation is disabled and during silence-triggered turns. Refresh the call page after updating to load the call-ended event handler.
+The AI can hang up when the caller asks or the conversation has naturally ended. The tool stops further model steps and tools. Any farewell in the same response plays first. The server waits up to 60 seconds for its playback receipt. Manual hangup is immediate. The browser shows **Call ended**, stops playback, releases the microphone and stops reconnecting. Brief silence alone is not a reason to hang up. This tool remains available when main-agent delegation is disabled and during silence-triggered turns. Refresh the call page after updating to load the call-ended event handler.
 
 By default, the call LLM also has a tool scoped to the selected session:
 
@@ -75,9 +77,9 @@ Hanging up stops the call's STT/LLM/TTS worker, while already delegated main-age
 
 This is **automatic turn-taking**, with capture paused during thinking and playback. Full-duplex interruption is not implemented.
 
-Captions update as the agent generates text. The plugin sends successive phrases to TTS in order, so one reply may use several synthesis requests. The browser plays 16-bit PCM WAV and supported MP3 streams as bytes arrive. Other formats buffer one phrase before playback and require browser codec support. Raw OpenAI PCM assumes 24 kHz mono signed 16-bit little-endian samples. KiraAI clients without native streaming deliver a complete model response or audio clip at once.
+Captions update as the agent generates text. The plugin groups short phrases, starts up to two synthesis requests concurrently and sends audio in order. The browser plays 16-bit PCM WAV and supported MP3 streams as bytes arrive. Other formats buffer one phrase before playback and require browser codec support. Raw OpenAI PCM assumes 24 kHz mono signed 16-bit little-endian samples. KiraAI clients without native streaming deliver a complete model response or audio clip at once.
 
-When the agent starts a tool call, the page drops that step's provisional caption and stops its audio. Speech already played may have been heard. Only the final reply is archived as one message, with one playback acknowledgement after all phrases.
+When an intermediate tool step finishes without ending the call, the page drops that step's provisional caption and stops its audio. Speech already played may have been heard. Only the final reply is archived as one message, with one playback acknowledgement after all phrases.
 
 By default, after **30 seconds of uninterrupted microphone listening without caller speech**, the call AI generates one brief, contextual spoken reply. Configure or disable this in **Speak after silence**. Dialing, thinking, playback, microphone mute and disconnects do not count; listening starts a fresh timer when resumed. The default limit is one proactive attempt until the caller submits another utterance or clears the call context. Task results, mute changes and reconnects do not reset the limit; failed attempts count too. With a higher limit, each attempt waits for another full silence interval after playback. Queued speech and task results take priority. These turns use the call persona/context without STT or the main-agent delegation tool. Only the generated assistant reply is archived; the internal timer prompt is not recorded as caller speech.
 
