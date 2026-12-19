@@ -207,7 +207,18 @@ button:active:not(:disabled) { transform: scale(.96); }
 .caption-message p { margin: 0; white-space: pre-wrap; }
 
 @media (max-width: 760px) {
-  .captions-visible .contact { display: none; }
+  .captions-visible .contact {
+    position: absolute;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: calc(100% - 160px);
+    height: 44px;
+    padding: 0;
+    justify-content: center;
+  }
+  .captions-visible .contact > :not(.call-status) { display: none; }
+  .captions-visible .call-status { margin: 0; font-size: 13px; }
   .caption-panel { width: 100%; height: calc(95svh - 240px); min-height: 160px; }
 }
 @media (max-height: 660px) {

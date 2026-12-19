@@ -299,11 +299,15 @@ player.onStateChange(
   },
 )
 
+function nearTranscriptEnd(log) {
+  return log.scrollHeight - log.scrollTop - log.clientHeight < 24
+}
+
 function handleMessage(data) {
   if (!callActive) return
   const log = $('transcript')
   const captionChanged = ['caption', 'transcript', 'discard'].includes(data.type)
-  const follow = captionChanged && log.scrollHeight - log.scrollTop - log.clientHeight < 24
+  const follow = captionChanged && nearTranscriptEnd(log)
   switch (data.type) {
     case 'bound':
       callId = data.call_id
@@ -521,7 +525,15 @@ async function init() {
     $('live-captions').setAttribute('aria-hidden', String(!$('live-toggle').checked))
     followCaptions()
   })
-  window.addEventListener('resize', followCaptions)
+  const log = $('transcript')
+  let pinned = true
+  log.addEventListener('scroll', () => {
+    pinned = nearTranscriptEnd(log)
+  })
+  window.addEventListener('resize', () => {
+    followCaptions()
+    if (pinned && !$('caption-panel').hidden) log.scrollTop = log.scrollHeight
+  })
   $('btn-captions').addEventListener('click', () => showCaptions($('caption-panel').hidden))
   $('btn-close-captions').addEventListener('click', () => {
     showCaptions(false)
@@ -529,7 +541,7 @@ async function init() {
   })
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !$('caption-panel').hidden && !$('session-modal').open
-      && !$('call-settings').matches(':popover-open')) {
+      && !(window.CSS?.supports('selector(:popover-open)') && $('call-settings').matches(':popover-open'))) {
       showCaptions(false)
       $('btn-captions').focus()
     }

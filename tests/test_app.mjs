@@ -153,6 +153,25 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
       assert.equal(element('caption-panel').hidden, true)
       element('btn-captions').handlers.click()
       assert.equal(element('transcript').children.length, 2)
+      const log = element('transcript')
+      Object.assign(log, {scrollHeight:600, clientHeight:200, scrollTop:400})
+      log.handlers.scroll()
+      log.scrollHeight = 800
+      windowHandlers.resize()
+      assert.equal(log.scrollTop, 800)
+      log.scrollTop = 100
+      log.handlers.scroll()
+      log.scrollHeight = 900
+      windowHandlers.resize()
+      assert.equal(log.scrollTop, 100)
+
+      const settings = element('call-settings')
+      window.CSS = {supports:() => true}
+      settings.matches = () => true
+      documentHandlers.keydown({key:'Escape'})
+      assert.equal(element('caption-panel').hidden, false)
+      window.CSS.supports = () => false
+      settings.matches = () => { throw new SyntaxError('Unsupported selector') }
       documentHandlers.keydown({key:'Escape'})
       assert.equal(element('btn-captions').attrs['aria-pressed'], 'false')
       onMessage({type:'transcript', role:'user', text:'Next'})
