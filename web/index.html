@@ -10,11 +10,24 @@
 <body data-theme="light">
   <div id="app" data-state="disconnected">
     <header class="page-header">
-      <h1><svg class="icon brand-icon" aria-hidden="true"><use href="./icons.svg#phone"></use></svg><span data-i18n="title">AI 通话</span></h1>
-      <button id="btn-clear" class="header-action" type="button" disabled>
-        <svg class="icon" aria-hidden="true"><use href="./icons.svg#trash"></use></svg>
-        <span data-i18n="clear">清除对话</span>
+      <button id="btn-captions" class="tool" type="button" aria-pressed="false" aria-expanded="false" aria-controls="caption-panel">
+        <svg class="icon" aria-hidden="true"><use href="./icons.svg#captions"></use></svg>
+        <span class="sr-only" data-i18n="captionTitle"></span>
       </button>
+      <button id="btn-settings" class="tool" type="button" popovertarget="call-settings">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M3 7h4m4 0h10M3 17h10m4 0h4"/>
+          <circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/>
+        </svg>
+        <span class="sr-only" data-i18n="settings"></span>
+      </button>
+      <div id="call-settings" popover>
+        <label><span data-i18n="liveCaptions"></span><input id="live-toggle" type="checkbox" checked></label>
+        <button id="btn-clear" class="header-action" type="button" disabled>
+          <svg class="icon" aria-hidden="true"><use href="./icons.svg#trash"></use></svg>
+          <span data-i18n="clear">清除对话</span>
+        </button>
+      </div>
     </header>
 
     <main class="call-screen">
@@ -26,17 +39,29 @@
               <img id="avatar-image" alt="" hidden>
             </div>
           </div>
-          <h2 id="contact-name">AI</h2>
-          <p class="call-type" data-i18n="voiceCall">语音通话</p>
+          <h1 id="contact-name">AI</h1>
+          <div class="call-status">
+            <span id="call-duration">00:00</span>
+            <span id="status-text" role="status"></span>
+          </div>
           <div class="session-picker">
-            <span id="session-label" data-i18n="session">关联会话</span>
+            <span class="sr-only" id="session-label" data-i18n="session">关联会话</span>
             <div class="session-picker-row">
               <button id="session-select" class="session-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="session-modal" aria-labelledby="session-label session-value" disabled>
                 <span id="session-value">请选择会话</span>
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
               </button>
-              <button id="btn-refresh-sessions" type="button" data-i18n="refreshSessions">刷新</button>
+              <button id="btn-refresh-sessions" type="button">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M20 11a8 8 0 1 0-2 6.3M20 5v6h-6"/>
+                </svg>
+                <span class="sr-only" data-i18n="refreshSessions">刷新</span>
+              </button>
             </div>
+          </div>
+          <div id="live-captions">
+            <p id="live-user"></p>
+            <p id="live-assistant"></p>
           </div>
         </section>
 
@@ -51,35 +76,24 @@
           <div id="transcript" class="transcript" role="log" aria-live="polite" aria-relevant="additions"></div>
         </section>
 
-        <div class="call-status" role="status" aria-live="polite">
-          <p id="call-duration" class="call-duration" aria-label="通话时长">00:00</p>
-          <div class="waveform" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
-          <p id="status-text">准备通话</p>
-        </div>
       </div>
       <div class="call-bottom">
         <p id="call-error" class="call-error" role="alert" hidden></p>
-
-        <div class="controls" aria-label="通话控制">
+        <div class="controls" role="group" aria-label="通话控制">
           <button id="btn-mute" class="control" type="button" aria-pressed="false" disabled>
             <span class="control-disc"><svg class="icon" aria-hidden="true"><use href="./icons.svg#mic"></use></svg></span>
             <span id="mute-label" data-i18n="mute">静音</span>
           </button>
+          <div class="call-action">
+            <button id="btn-call" class="btn-call" type="button" aria-label="拨号" disabled>
+              <svg class="icon" aria-hidden="true"><use href="./icons.svg#phone"></use></svg>
+            </button>
+            <span id="call-label" data-i18n="dial">拨号</span>
+          </div>
           <button id="btn-speaker" class="control" type="button" aria-pressed="true">
             <span class="control-disc"><svg class="icon" aria-hidden="true"><use href="./icons.svg#volume-2"></use></svg></span>
             <span id="speaker-label" data-i18n="speaker">扬声器</span>
           </button>
-          <button id="btn-captions" class="control" type="button" aria-pressed="false" aria-expanded="false" aria-controls="caption-panel">
-            <span class="control-disc"><svg class="icon" aria-hidden="true"><use href="./icons.svg#captions"></use></svg></span>
-            <span data-i18n="captions">字幕</span>
-          </button>
-        </div>
-
-        <div class="call-action">
-          <button id="btn-call" class="btn-call" type="button" aria-label="拨号" disabled>
-            <svg class="icon" aria-hidden="true"><use href="./icons.svg#phone"></use></svg>
-          </button>
-          <span id="call-label" data-i18n="dial">拨号</span>
         </div>
       </div>
     </main>
