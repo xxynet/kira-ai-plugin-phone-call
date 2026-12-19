@@ -1,7 +1,8 @@
 export const messages = {
   zh: {
     title: 'AI 通话',
-    voiceCall: '语音通话',
+    settings: '通话设置',
+    liveCaptions: '实时字幕',
     session: '关联会话',
     selectSession: '请选择会话',
     closeSessions: '关闭会话选择',
@@ -46,7 +47,8 @@ export const messages = {
   },
   en: {
     title: 'AI Phone Call',
-    voiceCall: 'Voice call',
+    settings: 'Call settings',
+    liveCaptions: 'Live captions',
     session: 'Linked session',
     selectSession: 'Select a session',
     closeSessions: 'Close session picker',

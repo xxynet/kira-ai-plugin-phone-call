@@ -76,6 +76,7 @@ function setIcon(id, icon) {
 function render() {
   sessionPicker.setDisabled(callActive || ending || sessionsLoading)
   $('btn-refresh-sessions').disabled = callActive || ending || sessionsLoading
+  $('app').dataset.active = String(callActive)
   $('app').dataset.state = state
   $('app').dataset.muted = String(micMuted)
   $('status-text').textContent = t(clearing ? 'clearing' : micMuted && state === 'listening' ? 'muted' : state)
@@ -117,9 +118,13 @@ function applyContext(ctx) {
   document.querySelector('.controls').setAttribute('aria-label', t('controls'))
   $('btn-close-captions').setAttribute('aria-label', t('closeCaptions'))
   $('btn-close-sessions').setAttribute('aria-label', t('closeSessions'))
+  $('btn-refresh-sessions').title = t('refreshSessions')
+  $('btn-settings').title = t('settings')
+  $('btn-captions').title = t('captionTitle')
   sessionPicker.render()
   for (const element of document.querySelectorAll('[data-no-speech]')) element.textContent = t('noSpeech')
   render()
+  updateCaptions()
 }
 
 function showError(message, key = null) {
@@ -137,10 +142,30 @@ function clearError() {
 let draft = null
 let pendingAck = null
 
+function updateCaptions() {
+  const log = $('transcript')
+  const latest = log.lastElementChild
+  const reply = latest?.dataset.role === 'assistant' ? latest : null
+  const heard = reply ? reply.previousElementSibling : latest
+  const user = heard?.dataset.role === 'user' ? heard : null
+  $('live-user').textContent = user?.lastElementChild.textContent || ''
+  $('live-assistant').textContent = reply?.lastElementChild.textContent || ''
+  followCaptions()
+}
+
+function followCaptions() {
+  for (const id of ['live-user', 'live-assistant']) {
+    const line = $(id)
+    line.scrollTop = line.scrollHeight
+    line.classList.toggle('overflow', line.scrollTop > 0)
+  }
+}
+
 function clearTranscript() {
   draft = null
   $('transcript').replaceChildren()
   $('caption-empty').hidden = false
+  updateCaptions()
 }
 
 function appendMessage(role, text) {
@@ -162,7 +187,6 @@ function appendMessage(role, text) {
   message.append(label, content)
   $('transcript').appendChild(message)
   $('caption-empty').hidden = true
-  $('transcript').scrollTop = $('transcript').scrollHeight
   return content
 }
 
@@ -210,6 +234,7 @@ async function refreshPersona() {
   personaName = persona.name
   if (avatarUrl) URL.revokeObjectURL(avatarUrl)
   avatarUrl = null
+  $('app').style.removeProperty('--portrait')
   $('avatar-image').hidden = true
   $('avatar-image').removeAttribute('src')
   $('avatar-fallback').hidden = false
@@ -276,6 +301,9 @@ player.onStateChange(
 
 function handleMessage(data) {
   if (!callActive) return
+  const log = $('transcript')
+  const captionChanged = ['caption', 'transcript', 'discard'].includes(data.type)
+  const follow = captionChanged && log.scrollHeight - log.scrollTop - log.clientHeight < 24
   switch (data.type) {
     case 'bound':
       callId = data.call_id
@@ -308,7 +336,6 @@ function handleMessage(data) {
     case 'caption':
       draft ??= appendMessage('assistant', '')
       draft.textContent += data.delta
-      $('transcript').scrollTop = $('transcript').scrollHeight
       break
     case 'transcript':
       if (draft && data.role === 'assistant') {
@@ -348,6 +375,10 @@ function handleMessage(data) {
       clearTranscript()
       resumeListening()
       break
+  }
+  if (captionChanged) {
+    updateCaptions()
+    if (follow) log.scrollTop = log.scrollHeight
   }
 }
 
@@ -448,11 +479,11 @@ async function endCall(notifyServer = true) {
 }
 
 function showCaptions(visible) {
-  document.querySelector('.contact').hidden = visible
   $('app').classList.toggle('captions-visible', visible)
   $('caption-panel').hidden = !visible
   $('btn-captions').setAttribute('aria-pressed', String(visible))
   $('btn-captions').setAttribute('aria-expanded', String(visible))
+  followCaptions()
   if (visible) $('transcript').scrollTop = $('transcript').scrollHeight
 }
 
@@ -462,6 +493,7 @@ async function init() {
   applyContext(ctx)
   window.PluginPageContext.onContext(applyContext)
   $('avatar-image').onload = () => {
+    $('app').style.setProperty('--portrait', 'url("' + avatarUrl + '")')
     $('avatar-image').hidden = false
     $('avatar-fallback').hidden = true
   }
@@ -485,13 +517,19 @@ async function init() {
     if (hangupTone) hangupTone.muted = !speakerEnabled
     render()
   })
+  $('live-toggle').addEventListener('change', () => {
+    $('live-captions').setAttribute('aria-hidden', String(!$('live-toggle').checked))
+    followCaptions()
+  })
+  window.addEventListener('resize', followCaptions)
   $('btn-captions').addEventListener('click', () => showCaptions($('caption-panel').hidden))
   $('btn-close-captions').addEventListener('click', () => {
     showCaptions(false)
     $('btn-captions').focus()
   })
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !$('caption-panel').hidden) {
+    if (event.key === 'Escape' && !$('caption-panel').hidden && !$('session-modal').open
+      && !$('call-settings').matches(':popover-open')) {
       showCaptions(false)
       $('btn-captions').focus()
     }

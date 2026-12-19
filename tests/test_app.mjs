@@ -6,15 +6,21 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
   const nodes = new Map()
   const element = (id) => {
     if (!nodes.has(id)) nodes.set(id, {
-      dataset:{}, hidden:false, disabled:false, textContent:'', children:[], handlers:{}, attrs:{}, open:false,
+      style:{removeProperty() {}}, dataset:{}, hidden:false, disabled:false, textContent:'', children:[], handlers:{}, attrs:{}, open:false,
       classList:{values:new Set(), toggle(name, enabled) { enabled ? this.values.add(name) : this.values.delete(name) }},
       setAttribute(key, value) { this.attrs[key] = value },
       removeAttribute() {},
+      matches() { return false },
       querySelector() { return {setAttribute() {}} },
       addEventListener(name, callback) { this.handlers[name] = callback },
       replaceChildren(...items) { this.children = items },
-      append(...items) { this.children.push(...items) },
-      appendChild(item) { this.append(item) },
+      get lastElementChild() { return this.children.at(-1) },
+      append(...items) {
+        for (const item of items) item.parentElement = this
+        this.children.push(...items)
+      },
+      remove() { this.parentElement.children = this.parentElement.children.filter(item => item !== this) },
+      appendChild(item) { item.previousElementSibling = this.lastElementChild; this.append(item) },
       focus() { document.activeElement = this },
       showModal() { this.open = true },
       close() { this.open = false; this.handlers.close?.(); element('session-select').focus() },
@@ -129,24 +135,35 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
     assert.equal(element('status-text').textContent, 'listening')
     assert.equal(listening, true)
     assert.deepEqual(controls.at(-1), {type:'availability', available:true, listening:true})
-    await t.test('captions replace the contact area and preserve received text when toggled', () => {
+    await t.test('captions open the transcript and preserve received text when toggled', () => {
       element('btn-captions').handlers.click()
-      assert.equal(element('.contact').hidden, true)
       assert.equal(element('caption-panel').hidden, false)
       assert.equal(element('app').classList.values.has('captions-visible'), true)
+      onMessage({type:'transcript', role:'user', text:'Hello'})
+      assert.equal(element('live-user').textContent, 'Hello')
       onMessage({type:'caption', delta:'A '})
       onMessage({type:'caption', delta:'spoken'})
-      assert.equal(element('transcript').children[0].children[1].textContent, 'A spoken')
+      assert.equal(element('transcript').children[1].children[1].textContent, 'A spoken')
+      assert.equal(element('live-assistant').textContent, 'A spoken')
       onMessage({type:'transcript', role:'assistant', text:'A spoken reply'})
-      assert.equal(element('transcript').children[0].children[1].textContent, 'A spoken reply')
+      assert.equal(element('transcript').children[1].children[1].textContent, 'A spoken reply')
+      assert.equal(element('live-assistant').textContent, 'A spoken reply')
+      assert.equal(element('live-user').textContent, 'Hello')
       element('btn-close-captions').handlers.click()
-      assert.equal(element('.contact').hidden, false)
       assert.equal(element('caption-panel').hidden, true)
       element('btn-captions').handlers.click()
-      assert.equal(element('transcript').children.length, 1)
+      assert.equal(element('transcript').children.length, 2)
       documentHandlers.keydown({key:'Escape'})
-      assert.equal(element('.contact').hidden, false)
       assert.equal(element('btn-captions').attrs['aria-pressed'], 'false')
+      onMessage({type:'transcript', role:'user', text:'Next'})
+      assert.equal(element('live-assistant').textContent, '')
+      onMessage({type:'caption', delta:'Discard me'})
+      onMessage({type:'discard'})
+      assert.equal(element('live-assistant').textContent, '')
+      assert.equal(element('live-user').textContent, 'Next')
+      onMessage({type:'cleared'})
+      assert.equal(element('live-user').textContent, '')
+      assert.equal(element('transcript').children.length, 0)
     })
     await t.test('muting cancels speech capture and allows task replies without sending microphone audio', async () => {
       onActivity('speech')
