@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" stroke-linecap="round" stroke-linejoin="round">
+<defs><linearGradient id="bg-phone-call" x2="0.55" y2="1"><stop stop-color="#4BDC85"/><stop offset="1" stop-color="#029568"/></linearGradient></defs>
+<rect width="96" height="96" rx="24" fill="url(#bg-phone-call)"/>
+<path d="M22 21Q27 17 31 22L40 35Q42 39 38 42L33 46Q39 58 51 63L56 57Q59 54 63 56L76 65Q80 69 75 74Q67 83 51 76Q28 66 18 42Q13 28 22 21" fill="white"/>
+<path d="M51 31v6m9-15v24m9-29v34m9-23v12" stroke="#d1ffdf" stroke-width="5"/>
+</svg>
