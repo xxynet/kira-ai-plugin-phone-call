@@ -1,7 +1,7 @@
 {
     "display_name": "Phone Call",
     "plugin_id": "kira-ai-plugin-phone-call",
-    "version": "1.2.6",
+    "version": "1.2.7",
     "icon": "icon.svg",
     "core_version": ">=3.5.0",
     "author": "xxynet",
