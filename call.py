@@ -100,6 +100,9 @@ class CallSession:
         self.results = deque()
         self.turns = deque(maxlen=self.settings.conversation.max_turns)
         self.seen = set()
+        self.turn_task = None
+        self.turn_done = asyncio.Event()
+        self.interrupting = False
         self.playbacks = set()
         self.playback_lock = asyncio.Lock()
         self.system_text = ""
@@ -150,7 +153,9 @@ class CallSession:
                 {"type": "bound", "call_id": self.id, "session_id": self.session.sid}
             ):
                 if self.ready:
-                    await self._send_frame({"type": "ready", "busy": self.busy})
+                    await self._send_frame(
+                        {"type": "ready", "busy": self.busy, "interruptible": True}
+                    )
                 await self._flush_outbox()
         if self.worker is None:
             self.worker = asyncio.create_task(self.run(), name=f"phone-call:{self.id}")
@@ -282,6 +287,18 @@ class CallSession:
         self.audio.append((audio, mime))
         self.wake.set()
 
+    async def interrupt(self):
+        self.set_availability(False)
+        if self.ready and self.active and not self.end_requested:
+            if self.busy:
+                self.interrupting = True
+                if self.turn_task:
+                    self.turn_task.cancel()
+                await self.turn_done.wait()
+            for record_id in list(self.playbacks):
+                await self.finish_playback(record_id, "stopped")
+        await self.send({"type": "interrupted"})
+
     async def clear(self):
         if not self.ready or self.busy or self.audio:
             raise ValueError("Wait for the current reply before clearing the call")
@@ -316,7 +333,7 @@ class CallSession:
 
             await asyncio.wait_for(prepare(), self.settings.timeouts.preparation)
             self.ready = True
-            await self.send({"type": "ready", "busy": False})
+            await self.send({"type": "ready", "busy": False, "interruptible": True})
             while self.active:
                 timeout = self._silence_timeout()
                 if timeout is None:
@@ -336,13 +353,15 @@ class CallSession:
                     self.silence_prompts += 1
                 else:
                     continue
+                self.turn_done.clear()
                 self.busy = True
                 self.set_availability(False)
-                await self.send({"type": "status", "state": "thinking"})
                 try:
-                    await asyncio.wait_for(
-                        self._turn(*item), self.settings.timeouts.turn
-                    )
+                    await self.send({"type": "status", "state": "thinking"})
+                    if self.interrupting:
+                        continue
+                    self.turn_task = asyncio.create_task(self._turn(*item))
+                    await asyncio.wait_for(self.turn_task, self.settings.timeouts.turn)
                     if self.farewell_id is not None:
                         try:
                             await asyncio.wait_for(self.farewell_done.wait(), 60)
@@ -351,6 +370,9 @@ class CallSession:
                                 "[phone-call] farewell playback unconfirmed: %s",
                                 self.id,
                             )
+                except asyncio.CancelledError:
+                    if not self.interrupting or not self.active:
+                        raise
                 except Exception as exc:
                     logger.exception("[phone-call] turn failed")
                     fatal = isinstance(exc, SessionDeletedError)
@@ -364,6 +386,9 @@ class CallSession:
                         }
                     )
                 finally:
+                    self.turn_task = None
+                    self.interrupting = False
+                    self.turn_done.set()
                     self.busy = False
                     if self.end_requested:
                         self.active = False
@@ -555,7 +580,15 @@ class CallSession:
 
         self.turns.append(context.new_messages.copy())
         try:
-            record_id = await self.history.write("assistant", text, source="reply")
+            # Keep the receipt if interruption races an accepted archive write.
+            write = asyncio.create_task(
+                self.history.write("assistant", text, source="reply")
+            )
+            try:
+                record_id = await asyncio.shield(write)
+            except asyncio.CancelledError:
+                record_id = await write
+                raise
             if not text.startswith(speech.text):
                 await speech.discard()
                 speech = Speech(self)
@@ -570,7 +603,11 @@ class CallSession:
             await speech.discard()
             if record_id:
                 await self.ctx.message_history.finish_outgoing(
-                    record_id, status="failed", error_type="SpeechSynthesisFailed"
+                    record_id,
+                    status="unknown" if self.interrupting else "failed",
+                    error_type="Playback:stopped"
+                    if self.interrupting
+                    else "SpeechSynthesisFailed",
                 )
                 self.playbacks.discard(record_id)
             raise

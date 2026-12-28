@@ -67,7 +67,7 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
       setListening(value) { listening = value }, isListening:() => listening,
       dispose:async () => { listening = false; disposals++ },
     },
-    player:{onStateChange() {}, isPlaying:() => playing, stopAll() {}, setMuted() {}, enqueue() {}},
+    player:{onStateChange() {}, isPlaying:() => playing, stopAll() { playing = false }, setMuted() {}, enqueue() {}},
     ringback:{load:async () => {}, dispose() { ringing = false }, start() { ringing = true }, stop() { ringing = false }, setMuted(value) { ringbackMuted = value }},
     i18n:{setLocale() {}, t:key => key},
     persona:{loadPersona:async () => ({name:'Fixture', id:null}), loadPersonaAvatar:async () => null},
@@ -234,6 +234,21 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
     onMessage({type:'ready', busy:false})
     assert.equal(ringing, false)
     assert.equal(listening, true)
+    await t.test('speech stops playback and preserves the interrupting utterance', async () => {
+      onMessage({type:'ready', busy:true, interruptible:true})
+      playing = true
+      onMessage({type:'status', state:'speaking'})
+      assert.equal(listening, true)
+      onActivity('speech')
+      assert.equal(controls.at(-1).type, 'interrupt')
+      assert.equal(playing, false)
+      onMessage({type:'chunk', bytes:new Uint8Array([1])})
+      onMessage({type:'status', state:'idle'})
+      assert.equal(controls.at(-1).type, 'interrupt')
+      onMessage({type:'interrupted'})
+      await onUtterance(new Blob(['new voice'], {type:'audio/webm'}))
+      assert.equal(controls.at(-1).type, 'audio_end')
+    })
     await t.test('AI hangup releases the microphone and connection without sending another hangup', async () => {
       const count = controls.length
       const previousDisposals = disposals

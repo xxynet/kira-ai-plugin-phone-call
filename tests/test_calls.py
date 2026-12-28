@@ -445,6 +445,40 @@ async def test_cleanup_can_finalize_after_exhausted_progress_budget(
     assert "unconfirmed" in records.messages[0].chain[0].text
 
 
+async def test_interrupt_cancels_stream_and_accepts_next_utterance(plugin, call):
+    socket = Socket()
+    cancelled = asyncio.Event()
+
+    async def chat(request):
+        yield LLMStreamChunk(delta_text="第一句。")
+        await asyncio.Event().wait()
+
+    async def synthesize(text):
+        try:
+            yield b"first"
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    call.settings = CallSettings(history={"enabled": False})
+    plugin.test_model.chat_stream = chat
+    plugin.test_model.text_to_speech_stream = synthesize
+    await call.attach(socket)
+    await until(lambda: call.ready)
+    call.results.append("result")
+    call.set_availability(True, listening=True)
+    await until(lambda: any(f["type"] == "chunk" for f in socket.frames))
+    await asyncio.wait_for(call.interrupt(), 2)
+    assert cancelled.is_set()
+    assert call.active and not call.busy and not call.worker.done()
+    assert socket.frames[-1] == {"type": "interrupted"}
+    assert not any(f["type"] == "error" for f in socket.frames)
+    call._turn = AsyncMock()
+    call.submit_audio(b"next", "audio/webm", "next")
+    await until(lambda: call._turn.await_count == 1)
+    call._turn.assert_awaited_once_with("audio", (b"next", "audio/webm"))
+
+
 async def test_streams_before_either_model_finishes_and_commits_one_reply(plugin, call):
     socket = call.ws = Socket()
     first_sent = asyncio.Event()
@@ -1107,7 +1141,19 @@ async def test_another_webui_user_cannot_resume_a_call(plugin, call):
     assert call.ws is None
 
 
-async def test_muted_or_interrupted_audio_is_not_marked_as_heard(call):
+async def test_interrupt_stops_pending_playback_and_ignores_late_receipt(call):
+    call.ready = True
+    record_id = await call.history.write("assistant", "reply", source="reply")
+    call.playbacks.add(record_id)
+    await call.interrupt()
+    await call.finish_playback(record_id, "ended")
+    record = await call.ctx.message_history.get_message(record_id)
+    assert record.status == "unknown"
+    assert record.error_type == "Playback:stopped"
+    assert not call.playbacks
+
+
+async def test_muted_audio_is_not_marked_as_heard(call):
     record_id = await call.history.write("assistant", "reply", source="reply")
     call.playbacks.add(record_id)
     await call.finish_playback(record_id, "muted")

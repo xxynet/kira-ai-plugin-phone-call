@@ -75,7 +75,7 @@ Hanging up stops the call's STT/LLM/TTS worker, while already delegated main-age
 
 ## Connection and execution limits
 
-This is **automatic turn-taking**, with capture paused during thinking and playback. Full-duplex interruption is not implemented.
+Speak while the AI is thinking or playing a reply to interrupt it. About 200 ms of sustained voice activity stops playback and requests cancellation of the current reply. Your utterance becomes the next input when you finish speaking. Muting the microphone disables interruption. If speaker echo causes false triggers, lower the volume or use headphones.
 
 Captions update as the agent generates text. The plugin groups short phrases, starts up to two synthesis requests concurrently and sends audio in order. The browser plays 16-bit PCM WAV and supported MP3 streams as bytes arrive. Other formats buffer one phrase before playback and require browser codec support. Raw OpenAI PCM assumes 24 kHz mono signed 16-bit little-endian samples. KiraAI clients without native streaming deliver a complete model response or audio clip at once.
 

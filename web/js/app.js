@@ -13,6 +13,8 @@ let state = 'disconnected'
 let callActive = false
 let ending = false
 let busy = false
+let interruptible = false
+let interruptPending = false
 let clearing = false
 let micMuted = false
 let speakerEnabled = true
@@ -258,6 +260,29 @@ function pauseListening() {
   recorder.setListening(false)
 }
 
+function monitorReply() {
+  if (!interruptible || micMuted || !callReady || clearing) pauseListening()
+  else if (!recorder.isListening()) recorder.setListening(true)
+}
+
+function removeDraft() {
+  draft?.parentElement?.remove()
+  draft = null
+  $('caption-empty').hidden = $('transcript').children.length > 0
+}
+
+function interruptReply() {
+  if (!interruptible || interruptPending || !callReady || micMuted || clearing ||
+      (!busy && !player.isPlaying())) return
+  interruptPending = true
+  ws.sendControl('interrupt')
+  player.stopAll()
+  removeDraft()
+  updateCaptions()
+  busy = false
+  setState('listening')
+}
+
 function resumeListening() {
   if (!callReady || !callActive || !ws.isConnected() || busy || clearing || player.isPlaying()) return
   if (!micMuted && !recorder.isListening()) recorder.setListening(true)
@@ -288,7 +313,7 @@ async function handleUtterance(blob) {
 player.onStateChange(
   () => {
     if (!callActive) return
-    pauseListening()
+    monitorReply()
     setState('speaking')
   },
   () => { if (callActive) resumeListening() },
@@ -305,6 +330,11 @@ function nearTranscriptEnd(log) {
 
 function handleMessage(data) {
   if (!callActive) return
+  if (data.type === 'interrupted') {
+    interruptPending = false
+    return
+  }
+  if (interruptPending && ['status', 'caption', 'discard', 'clip', 'chunk', 'clip_end', 'reply_end'].includes(data.type)) return
   const log = $('transcript')
   const captionChanged = ['caption', 'transcript', 'discard'].includes(data.type)
   const follow = captionChanged && nearTranscriptEnd(log)
@@ -315,6 +345,8 @@ function handleMessage(data) {
     case 'ready':
       ringback.stop()
       callReady = true
+      interruptPending = false
+      interruptible = data.interruptible === true
       if (pendingAck) ws.sendControl('playback_done', pendingAck)
       pendingAck = null
       busy = data.busy === true
@@ -322,6 +354,7 @@ function handleMessage(data) {
         startedAt = performance.now()
         durationTimer = setInterval(updateDuration, 1000)
       }
+      if (busy || player.isPlaying()) monitorReply()
       if (player.isPlaying()) setState('speaking')
       else if (busy) setState('thinking')
       else resumeListening()
@@ -329,7 +362,7 @@ function handleMessage(data) {
     case 'status':
       if (data.state === 'thinking' || data.state === 'speaking') {
         busy = true
-        pauseListening()
+        monitorReply()
         setState(data.state)
       } else if (data.state === 'idle') {
         busy = false
@@ -348,9 +381,7 @@ function handleMessage(data) {
       } else if (data.role && data.text) appendMessage(data.role, data.text)
       break
     case 'discard':
-      draft?.parentElement?.remove()
-      draft = null
-      $('caption-empty').hidden = $('transcript').children.length > 0
+      removeDraft()
       player.stopAll()
       if (busy) setState('thinking')
       break
@@ -417,8 +448,11 @@ async function startCall() {
 
   recorder.setMuted(false)
   recorder.start(handleUtterance, (activity) => {
-    if (activity === 'speech') ws.sendControl('availability', { available: false })
-  })
+    if (activity === 'speech') {
+      ws.sendControl('availability', { available: false })
+      interruptReply()
+    }
+  }, () => busy || player.isPlaying())
   pauseListening()
   try {
     ws.connect(
@@ -511,6 +545,7 @@ async function init() {
     micMuted = !micMuted
     recorder.setMuted(micMuted)
     if (micMuted) pauseListening()
+    else if (busy || player.isPlaying()) monitorReply()
     resumeListening()
     render()
   })
