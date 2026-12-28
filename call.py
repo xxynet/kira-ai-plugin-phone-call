@@ -1,4 +1,4 @@
-"""One resumable half-duplex call with serial model turns and bounded tools."""
+"""One resumable call with serial model turns and bounded tools."""
 
 import asyncio
 import base64
@@ -12,6 +12,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from core.agent.base_agent_executor import AgentStreamDelta, BaseAgentExecutionContext
 from core.agent.config import AgentExecutionConfig, ToolExecutionConfig
+from core.agent.hooks import AgentExecutionHooks
 from core.agent.message import OpenAIMessage
 from core.agent.tool import ToolSet
 from core.chat.message_elements import Record
@@ -68,6 +69,29 @@ class EndCallTool(BaseTool):
         return "Call ended. Do not call more tools or generate a spoken reply."
 
 
+class VoiceStepHooks(AgentExecutionHooks):
+    """Play the text of a model step before dispatching its tools."""
+
+    def __init__(self, call):
+        self.call = call
+        self.speech = Speech(call)
+        self.stopped = False
+
+    async def on_llm_response(self, ctx, response):
+        if not response.tool_calls or response.status == "error":
+            return False
+        speech, self.speech = self.speech, Speech(self.call)
+        text = response.text_response or speech.text
+        if text.strip():
+            status = await self.call._play_reply(speech, text, before_tools=True)
+            self.stopped = status not in {"ended", "muted"}
+            if not self.stopped:
+                await self.call.send({"type": "status", "state": "thinking"})
+        else:
+            await speech.discard()
+        return self.stopped
+
+
 class CallSession:
     def __init__(self, plugin, session, owner):
         self.plugin = plugin
@@ -81,8 +105,7 @@ class CallSession:
         self.end_requested = False
         self.started_at = None
         self.end_reason = "interrupted"
-        self.farewell_id = None
-        self.farewell_done = asyncio.Event()
+        self.playback_waiters = {}
         self.ready = False
         self.busy = False
         self.available = False
@@ -219,8 +242,9 @@ class CallSession:
             error_type=None if status == "ended" else f"Playback:{status}",
         )
         self.playbacks.discard(record_id)
-        if record_id == self.farewell_id:
-            self.farewell_done.set()
+        waiter = self.playback_waiters.get(record_id)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(status)
 
     def set_availability(self, available, *, listening=False):
         self.available = available
@@ -347,7 +371,7 @@ class CallSession:
                 if self.audio:
                     item = ("audio", self.audio.popleft())
                 elif self.available and self.results:
-                    item = ("result", self.results.popleft())
+                    item = ("result", self.results[0])
                 elif self._silence_timeout() == 0:
                     item = ("silence", None)
                     self.silence_prompts += 1
@@ -360,16 +384,8 @@ class CallSession:
                     await self.send({"type": "status", "state": "thinking"})
                     if self.interrupting:
                         continue
-                    self.turn_task = asyncio.create_task(self._turn(*item))
+                    self.turn_task = asyncio.create_task(self._start_turn(*item))
                     await asyncio.wait_for(self.turn_task, self.settings.timeouts.turn)
-                    if self.farewell_id is not None:
-                        try:
-                            await asyncio.wait_for(self.farewell_done.wait(), 60)
-                        except asyncio.TimeoutError:
-                            logger.warning(
-                                "[phone-call] farewell playback unconfirmed: %s",
-                                self.id,
-                            )
                 except asyncio.CancelledError:
                     if not self.interrupting or not self.active:
                         raise
@@ -445,6 +461,12 @@ class CallSession:
                 finally:
                     await complete_write(self.plugin.bridge.end_call(self))
 
+    async def _start_turn(self, kind, payload):
+        # Keep queued results intact until the scheduled turn actually starts.
+        if kind == "result":
+            self.results.popleft()
+        await self._turn(kind, payload)
+
     async def _turn(self, kind, payload):
         if (
             await self.ctx.session_mgr.get_session(
@@ -505,9 +527,11 @@ class CallSession:
         tools = ToolSet()
         if self.settings.tasks.enabled and kind != "silence":
             tools.add(RequestMainAgentTool(self.plugin.bridge, self))
+        hooks = VoiceStepHooks(self)
         executor = self.ctx.create_agent_executor(
             [self.settings.get_model(self.ctx, "llm", session=self.session)],
             context=context,
+            hooks=hooks,
             request=LLMRequest(tool_set=tools, tool_choice="auto"),
             config=AgentExecutionConfig(
                 max_steps=self.settings.conversation.max_steps,
@@ -522,43 +546,18 @@ class CallSession:
         tools.add(EndCallTool(self, executor.abort))
         user_message = OpenAIMessage(role="user", content=prompt)
         context.append_messages(user_message)
-        speech = Speech(self)
         result = None
-        using_tools = False
-        record_id = None
         try:
             async with contextlib.aclosing(executor.run_stream()) as events:
                 async for event in events:
                     if isinstance(event, AgentStreamDelta):
-                        chunk = event.chunk
-                        if not using_tools:
-                            await speech.feed(chunk.delta_text)
-                        if chunk.tool_calls_delta:
-                            using_tools = True
+                        await hooks.speech.feed(event.chunk.delta_text)
                     else:
                         result = event
-                        if event.has_tool_calls or not event.is_final:
-                            await speech.discard()
-                            speech = Speech(self)
-                        using_tools = False
-            if self.end_requested:
-                # Aborting the executor suppresses its final step event.
-                text = (
-                    next(
-                        (
-                            m.content
-                            for m in reversed(context.new_messages)
-                            if m.role == "assistant"
-                        ),
-                        "",
-                    )
-                    or speech.text
-                )
-                if not text.strip():
-                    await speech.discard()
-                    self.turns.append(context.new_messages.copy())
-                    return
-            elif (
+            if self.end_requested or hooks.stopped:
+                self.turns.append(context.new_messages.copy())
+                return
+            if (
                 not result
                 or result.state != "success"
                 or not result.is_final
@@ -569,16 +568,20 @@ class CallSession:
                     if result and result.err
                     else "Voice agent ended without a final reply"
                 )
-            else:
-                text = result.llm_response.text_response or ""
+            text = result.llm_response.text_response or ""
             if not text.strip():
                 raise ValueError("Voice agent returned an empty reply")
         except BaseException:
             self.turns.append([user_message])
-            await speech.discard()
+            await hooks.speech.discard()
             raise
 
         self.turns.append(context.new_messages.copy())
+        await self._play_reply(hooks.speech, text)
+
+    async def _play_reply(self, speech, text, *, before_tools=False):
+        record_id = None
+        registered = False
         try:
             # Keep the receipt if interruption races an accepted archive write.
             write = asyncio.create_task(
@@ -596,12 +599,18 @@ class CallSession:
             await self.send({"type": "transcript", "role": "assistant", "text": text})
             await speech.finish()
             self.playbacks.add(record_id)
-            if self.end_requested:
-                self.farewell_id = record_id
+            registered = True
+            if before_tools:
+                waiter = asyncio.get_running_loop().create_future()
+                self.playback_waiters[record_id] = waiter
             await self.send({"type": "reply_end", "id": record_id})
+            if before_tools:
+                return await waiter
         except BaseException:
             await speech.discard()
-            if record_id:
+            if registered:
+                await self.finish_playback(record_id, "stopped")
+            elif record_id is not None:
                 await self.ctx.message_history.finish_outgoing(
                     record_id,
                     status="unknown" if self.interrupting else "failed",
@@ -609,5 +618,6 @@ class CallSession:
                     if self.interrupting
                     else "SpeechSynthesisFailed",
                 )
-                self.playbacks.discard(record_id)
             raise
+        finally:
+            self.playback_waiters.pop(record_id, None)

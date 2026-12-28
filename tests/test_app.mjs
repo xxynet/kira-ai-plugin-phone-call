@@ -245,6 +245,8 @@ test('call readiness, microphone muting and reconnect preserve delivery state', 
       onMessage({type:'chunk', bytes:new Uint8Array([1])})
       onMessage({type:'status', state:'idle'})
       assert.equal(controls.at(-1).type, 'interrupt')
+      onMessage({type:'reply_end', id:47})
+      assert.deepEqual(controls.at(-1), {type:'playback_done', id:47, status:'stopped'})
       onMessage({type:'interrupted'})
       await onUtterance(new Blob(['new voice'], {type:'audio/webm'}))
       assert.equal(controls.at(-1).type, 'audio_end')

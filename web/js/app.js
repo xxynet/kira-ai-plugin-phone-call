@@ -334,7 +334,11 @@ function handleMessage(data) {
     interruptPending = false
     return
   }
-  if (interruptPending && ['status', 'caption', 'discard', 'clip', 'chunk', 'clip_end', 'reply_end'].includes(data.type)) return
+  if (interruptPending && data.type === 'reply_end') {
+    ws.sendControl('playback_done', { id: data.id, status: 'stopped' })
+    return
+  }
+  if (interruptPending && ['status', 'caption', 'discard', 'clip', 'chunk', 'clip_end'].includes(data.type)) return
   const log = $('transcript')
   const captionChanged = ['caption', 'transcript', 'discard'].includes(data.type)
   const follow = captionChanged && nearTranscriptEnd(log)
