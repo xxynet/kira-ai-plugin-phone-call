@@ -50,7 +50,7 @@ The call LLM always has a tool scoped to the current call:
 end_call() -> "Call ended. Do not call more tools or generate a spoken reply."
 ```
 
-The AI can hang up when the caller asks or the conversation has naturally ended. The tool stops further model steps and tools. Any farewell in the same response plays first. The server waits up to 60 seconds for its playback receipt. Manual hangup is immediate. The browser shows **Call ended**, stops playback, releases the microphone and stops reconnecting. Brief silence alone is not a reason to hang up. This tool remains available when main-agent delegation is disabled and during silence-triggered turns. Refresh the call page after updating to load the call-ended event handler.
+The AI can hang up when the caller asks or the conversation has naturally ended. The tool stops further model steps and tools. When a model step includes speech and tools, playback must finish before any tool runs, including delegation and hangup. Muted playback counts as complete. Interrupting playback cancels the remaining step and keeps the call open. Playback errors or a turn timeout also prevent pending tools from running. Tools without preceding speech can run immediately. Manual hangup is immediate. The browser shows **Call ended**, stops playback, releases the microphone and stops reconnecting. Brief silence alone is not a reason to hang up. This tool remains available when main-agent delegation is disabled and during silence-triggered turns. Refresh the call page after updating to load the call-ended event handler.
 
 By default, the call LLM also has a tool scoped to the selected session:
 
@@ -75,7 +75,7 @@ Hanging up stops the call's STT/LLM/TTS worker, while already delegated main-age
 
 ## Connection and execution limits
 
-This is **automatic turn-taking**, with capture paused during thinking and playback. Full-duplex interruption is not implemented.
+Speak while the AI is thinking or playing a reply to interrupt it. About 200 ms of sustained voice activity stops playback and requests cancellation of the current reply. Your utterance becomes the next input when you finish speaking. Muting the microphone disables interruption. If speaker echo causes false triggers, lower the volume or use headphones.
 
 Captions update as the agent generates text. The plugin groups short phrases, starts up to two synthesis requests concurrently and sends audio in order. The browser plays 16-bit PCM WAV and supported MP3 streams as bytes arrive. Other formats buffer one phrase before playback and require browser codec support. Raw OpenAI PCM assumes 24 kHz mono signed 16-bit little-endian samples. KiraAI clients without native streaming deliver a complete model response or audio clip at once.
 

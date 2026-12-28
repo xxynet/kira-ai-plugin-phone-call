@@ -226,6 +226,8 @@ class PhoneCallPlugin(BasePlugin):
                     )
                 elif kind == "playback_done":
                     await call.finish_playback(data.get("id"), data.get("status"))
+                elif kind == "interrupt":
+                    await call.interrupt()
                 elif kind == "clear":
                     await call.clear()
         except WebSocketDisconnect:

@@ -29,6 +29,7 @@ let segmentStartedAt = null
 let noiseFloor = 0.006
 let utteranceHandler = null
 let activityHandler = null
+let isReplying = () => false
 
 export async function init() {
   if (mediaStream?.active) return true
@@ -66,7 +67,8 @@ export async function init() {
  * @param {(blob: Blob) => void} onUtterance
  * @param {(activity: 'speech'|'silence') => void} [onActivity]
  */
-export function start(onUtterance, onActivity) {
+export function start(onUtterance, onActivity, replying = () => false) {
+  isReplying = replying
   if (!mediaStream?.active || !analyser) return
 
   utteranceHandler = onUtterance
@@ -105,22 +107,23 @@ function _detectVoice() {
   const now = performance.now()
 
   if (!speechDetected) {
-    noiseFloor = Math.min(0.03, noiseFloor * 0.95 + rms * 0.05)
-    const startThreshold = Math.max(MIN_START_THRESHOLD, noiseFloor * 2.5)
+    const replying = isReplying()
+    const startThreshold = Math.max(replying ? 0.04 : MIN_START_THRESHOLD, noiseFloor * 2.5)
 
     if (rms >= startThreshold) {
       loudSince ??= now
-      if (now - loudSince >= SPEECH_START_MS) {
+      if (now - loudSince >= (replying ? 200 : SPEECH_START_MS)) {
         speechDetected = true
         speechStartedAt = now
         silenceSince = null
         activityHandler?.('speech')
       }
     } else {
+      noiseFloor = Math.min(0.03, noiseFloor * 0.95 + rms * 0.05)
       loudSince = null
     }
 
-    if (!speechDetected && segmentStartedAt && now - segmentStartedAt >= IDLE_SEGMENT_MS) {
+    if (!speechDetected && loudSince === null && segmentStartedAt && now - segmentStartedAt >= IDLE_SEGMENT_MS) {
       _stopSegment(false)
     }
     return

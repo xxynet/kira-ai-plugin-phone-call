@@ -445,6 +445,40 @@ async def test_cleanup_can_finalize_after_exhausted_progress_budget(
     assert "unconfirmed" in records.messages[0].chain[0].text
 
 
+async def test_interrupt_cancels_stream_and_accepts_next_utterance(plugin, call):
+    socket = Socket()
+    cancelled = asyncio.Event()
+
+    async def chat(request):
+        yield LLMStreamChunk(delta_text="第一句。")
+        await asyncio.Event().wait()
+
+    async def synthesize(text):
+        try:
+            yield b"first"
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    call.settings = CallSettings(history={"enabled": False})
+    plugin.test_model.chat_stream = chat
+    plugin.test_model.text_to_speech_stream = synthesize
+    await call.attach(socket)
+    await until(lambda: call.ready)
+    call.results.append("result")
+    call.set_availability(True, listening=True)
+    await until(lambda: any(f["type"] == "chunk" for f in socket.frames))
+    await asyncio.wait_for(call.interrupt(), 2)
+    assert cancelled.is_set()
+    assert call.active and not call.busy and not call.worker.done()
+    assert socket.frames[-1] == {"type": "interrupted"}
+    assert not any(f["type"] == "error" for f in socket.frames)
+    call._turn = AsyncMock()
+    call.submit_audio(b"next", "audio/webm", "next")
+    await until(lambda: call._turn.await_count == 1)
+    call._turn.assert_awaited_once_with("audio", (b"next", "audio/webm"))
+
+
 async def test_streams_before_either_model_finishes_and_commits_one_reply(plugin, call):
     socket = call.ws = Socket()
     first_sent = asyncio.Event()
@@ -512,6 +546,117 @@ async def test_reconnect_mid_sentence_continues_without_replaying_header(
     assert [f["type"] for f in resumed.frames].count("reply_end") == 1
 
 
+async def test_interrupt_during_thinking_preserves_queued_result(call):
+    call.settings = CallSettings(history={"enabled": False})
+    call._turn = AsyncMock()
+    socket = Socket()
+    sending = asyncio.Event()
+    release = asyncio.Event()
+
+    async def send(frame):
+        if frame.get("state") == "thinking":
+            sending.set()
+            await release.wait()
+        socket.frames.append(frame)
+
+    socket.send_json = send
+    await call.attach(socket)
+    await until(lambda: call.ready)
+    call.results.extend(["first", "second"])
+    call.set_availability(True)
+    await asyncio.wait_for(sending.wait(), 2)
+    interrupt = asyncio.create_task(call.interrupt())
+    await until(lambda: call.interrupting)
+    release.set()
+    await asyncio.wait_for(interrupt, 2)
+    call._turn.assert_not_awaited()
+    assert list(call.results) == ["first", "second"]
+    call.set_availability(True)
+    await until(lambda: call._turn.await_count == 1)
+    call._turn.assert_awaited_once_with("result", "first")
+    assert list(call.results) == ["second"]
+
+
+@pytest.mark.parametrize("action", ["interrupt", "ended", "muted", "error", "stopped"])
+async def test_speech_gates_delegation(plugin, call, action):
+    call.settings = CallSettings(history={"enabled": False})
+    plugin.test_model.chat.side_effect = [
+        LLMResponse(
+            "Let me check.",
+            tool_calls=[
+                {
+                    "id": "check",
+                    "function": {
+                        "name": "request_main_agent",
+                        "arguments": json.dumps({"task": "check calendar"}),
+                    },
+                }
+            ],
+        ),
+        LLMResponse("Request sent."),
+    ]
+
+    async def speak(text):
+        yield b"data"
+
+    plugin.test_model.text_to_speech_stream = speak
+    socket = Socket()
+    await call.attach(socket)
+    await until(lambda: call.ready)
+    call.results.append("result")
+    call.set_availability(True)
+    await until(lambda: bool(call.playback_waiters))
+    record_id = next(iter(call.playback_waiters))
+    assert not plugin.bridge.tasks
+    assert plugin.test_model.chat.await_count == 1
+    if action == "interrupt":
+        await asyncio.wait_for(call.interrupt(), 2)
+    else:
+        await call.finish_playback(record_id, action)
+    await until(lambda: not call.busy)
+    assert call.active and not call.playback_waiters
+    assert not any(f["type"] == "error" for f in socket.frames)
+    dispatched = action in {"ended", "muted"}
+    assert len(plugin.bridge.tasks) == int(dispatched)
+    assert plugin.test_model.chat.await_count == (2 if dispatched else 1)
+    assert [
+        f["text"]
+        for f in socket.frames
+        if f["type"] == "transcript" and f["role"] == "assistant"
+    ] == (["Let me check.", "Request sent."] if dispatched else ["Let me check."])
+
+
+@pytest.mark.parametrize("during_stream", [True, False])
+async def test_interrupt_goodbye_cancels_hangup(plugin, call, during_stream):
+    call.settings = CallSettings(history={"enabled": False})
+    plugin.test_model.chat.return_value = LLMResponse(
+        "Bye.",
+        tool_calls=[{"id": "end", "function": {"name": "end_call", "arguments": "{}"}}],
+    )
+
+    async def speak(text):
+        yield b"bye"
+        if during_stream:
+            await asyncio.Event().wait()
+
+    plugin.test_model.text_to_speech_stream = speak
+    socket = Socket()
+    await call.attach(socket)
+    await until(lambda: call.ready)
+    call.results.append("done")
+    call.set_availability(True)
+    boundary = "chunk" if during_stream else "reply_end"
+    await until(lambda: any(f["type"] == boundary for f in socket.frames))
+    assert not call.end_requested
+    await asyncio.wait_for(call.interrupt(), 2)
+    assert call.active and not call.end_requested and not call.busy
+    assert not call.playbacks and not call.playback_waiters
+    assert not any(f["type"] in {"ended", "error"} for f in socket.frames)
+    call._turn = AsyncMock()
+    call.submit_audio(b"wait", "audio/webm", "wait")
+    await until(lambda: call._turn.await_count == 1)
+
+
 async def test_late_end_call_preserves_provisional_audio_and_caption(plugin, call):
     socket = call.ws = Socket()
     streaming = asyncio.Event()
@@ -537,14 +682,18 @@ async def test_late_end_call_preserves_provisional_audio_and_caption(plugin, cal
 
     plugin.test_model.chat_stream = chat
     plugin.test_model.text_to_speech_stream = synthesize
-    await asyncio.wait_for(call._turn("silence", None), 3)
-    assert closed.is_set() and call.end_requested
-    assert socket.frames[-1] == {"type": "reply_end", "id": call.farewell_id}
-    assert call.farewell_id in call.playbacks
+    turn = asyncio.create_task(call._turn("silence", None))
+    await until(lambda: socket.frames and socket.frames[-1]["type"] == "reply_end")
+    record_id = socket.frames[-1]["id"]
+    assert closed.is_set() and not call.end_requested
+    assert record_id in call.playbacks
+    await call.finish_playback(record_id, "ended")
+    await asyncio.wait_for(turn, 3)
+    assert call.end_requested and not call.playbacks
     assert not any(f["type"] == "discard" for f in socket.frames)
     assert (
         "Goodbye!"
-        in (await call.ctx.message_history.get_message(call.farewell_id)).chain[0].text
+        in (await call.ctx.message_history.get_message(record_id)).chain[0].text
     )
 
 
@@ -1107,7 +1256,19 @@ async def test_another_webui_user_cannot_resume_a_call(plugin, call):
     assert call.ws is None
 
 
-async def test_muted_or_interrupted_audio_is_not_marked_as_heard(call):
+async def test_interrupt_stops_pending_playback_and_ignores_late_receipt(call):
+    call.ready = True
+    record_id = await call.history.write("assistant", "reply", source="reply")
+    call.playbacks.add(record_id)
+    await call.interrupt()
+    await call.finish_playback(record_id, "ended")
+    record = await call.ctx.message_history.get_message(record_id)
+    assert record.status == "unknown"
+    assert record.error_type == "Playback:stopped"
+    assert not call.playbacks
+
+
+async def test_muted_audio_is_not_marked_as_heard(call):
     record_id = await call.history.write("assistant", "reply", source="reply")
     call.playbacks.add(record_id)
     await call.finish_playback(record_id, "muted")
@@ -1366,7 +1527,7 @@ async def test_farewell_waits_for_receipt_and_records_one_lifecycle(
     if manual:
         await asyncio.wait_for(call.close("user"), 2)
     else:
-        await call.finish_playback(call.farewell_id, "ended")
+        await call.finish_playback(socket.frames[-1]["id"], "ended")
         await asyncio.wait_for(call.worker, 2)
         assert resumed.frames[-1]["type"] == "ended"
     await call.close()
